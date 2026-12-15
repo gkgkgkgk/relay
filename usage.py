@@ -56,7 +56,7 @@ def format_reset(target_ts, now=None):
     now = time.time() if now is None else now
     delta = target_ts - now
     if delta <= 0:
-        return 'resets soon'
+        return 'reset time passed'
     if delta < 3600:
         mins = max(1, int(delta // 60))
         return f'resets in {mins}m'
@@ -141,7 +141,7 @@ def read_claude(home=None, now=None):
                     usage.note = f'Limits synced {age_m // 60}h ago'
                 else:
                     usage.note = f'Limits synced {age_m // 1440}d ago'
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
 
     # 2. Recent session/token activity from JSONL logs (bounded to last 7 days & newest 60 files)
@@ -163,11 +163,14 @@ def read_claude(home=None, now=None):
                 if st.st_mtime >= week_cut:
                     files.append((st.st_mtime, p))
             files.sort(reverse=True)
-            for mtime, p in files[:60]:
+            for mtime, p in files:
+                # Count all active chats. Token samples are bounded for fast opening.
                 week_sess += 1
                 is_today = mtime >= day_cut
                 if is_today:
                     today_sess += 1
+                if week_sess>60:
+                    continue
                 try:
                     for rec in chats.records(p, tail=True, limit=256_000):
                         msg = rec.get('message')
@@ -192,6 +195,8 @@ def read_claude(home=None, now=None):
     usage.today_label = f'{today_sess} chats · {format_count(today_tok)} tokens' if today_sess or today_tok else 'No activity in 24h'
     usage.week_label = f'{week_sess} chats · {format_count(week_tok)} tokens' if week_sess or week_tok else 'No activity in 7d'
 
+    if week_sess:
+        usage.note = ' · '.join(filter(None,(usage.note,'Token estimates from recent log entries')))
     # 3. Lifetime stats cache if available
     stats_file = root / 'stats-cache.json'
     if stats_file.is_file():
@@ -260,7 +265,7 @@ def read_codex(home=None, now=None):
                     usage.note = (f'Limits synced {age_m}m ago' if age_m < 60
                                   else f'Limits synced {age_m // 60}h ago' if age_m < 1440
                                   else f'Limits synced {age_m // 1440}d ago')
-        except OSError:
+        except (OSError,ValueError,TypeError,AttributeError,OverflowError):
             pass
 
     # 2. Aggregate tokens & chats from state_*.sqlite
@@ -268,6 +273,7 @@ def read_codex(home=None, now=None):
         dbs = sorted(root.glob('state_[0-9]*.sqlite'), key=lambda p: p.stat().st_mtime)
         if dbs:
             with closing(chats.readonly(dbs[-1])) as db:
+                usage.note = ' · '.join(filter(None,(usage.note,'Token totals for chats active in each period')))
                 day_cut = int(now - 86400)
                 week_cut = int(now - 7 * 86400)
                 d_cnt, d_tok = db.execute(
@@ -316,7 +322,7 @@ def read_agy(home=None, now=None):
                 usage.today_label = f'{d_cnt} chats · {format_count(d_steps)} steps' if d_cnt else 'No activity in 24h'
                 usage.week_label = f'{w_cnt} chats · {format_count(w_steps)} steps' if w_cnt else 'No activity in 7d'
                 usage.total_label = f'{t_cnt} chats · {format_count(t_steps)} steps total' if t_cnt else ''
-                usage.note = 'Local activity summary (Antigravity does not export quota percentages locally)'
+                usage.note = 'Lifetime steps for chats active in each period · No local quota data'
         except (OSError, sqlite3.Error, ValueError):
             pass
     else:
@@ -326,11 +332,16 @@ def read_agy(home=None, now=None):
 
 def collect(live_sessions=(), home=None, now=None):
     """Collect unified usage across all supported harnesses plus live Relay tabs."""
-    items = {
-        'claude': read_claude(home, now),
-        'codex': read_codex(home, now),
-        'agy': read_agy(home, now),
-    }
+    items = {}
+    for provider,name,read in (('claude','Claude Code',read_claude),('codex','Codex',read_codex),
+                               ('agy','Antigravity',read_agy)):
+        try:
+            card = read(home,now)
+        except (OSError,ValueError,TypeError,AttributeError,KeyError,OverflowError,sqlite3.Error):
+            card = HarnessUsage(provider,name,note='Local usage data unavailable')
+        if not (card.meters or card.note or card.today_label or card.total_label):
+            card.note = 'No local usage data found'
+        items[provider] = card
     for s in live_sessions:
         brand = getattr(s, 'brand', None)
         if not brand or brand.provider not in items:

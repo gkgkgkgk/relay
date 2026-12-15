@@ -76,8 +76,6 @@ class Loader(Gtk.Widget):
         self.colors = [rgb(c) for c in PALETTES[self.provider]]
         self.t = GLib.get_monotonic_time() / 1e6
         self.tick = None
-        self.burst_at = None
-        self.calm = False
         self.set_can_target(False)
         self.connect('map', self._map)
         self.connect('unmap', self._unmap)
@@ -99,11 +97,6 @@ class Loader(Gtk.Widget):
         self.t = clock.get_frame_time() / 1e6
         self.queue_draw()
         return True
-
-    def burst(self):
-        """A short completion flare."""
-        self.burst_at = GLib.get_monotonic_time() / 1e6
-        self._map()
 
     def color(self, u):
         u %= 1.0
@@ -194,7 +187,7 @@ class Loader(Gtk.Widget):
         t = self.t if animations(self) else 0
         pad = s * .5
         bounds = rect(-pad, -pad, s + 2 * pad, s + 2 * pad)
-        if not self.calm and not software(self):
+        if not software(self):
             # The glow is a real gaussian blur, so it reads as light instead of a halo.
             snapshot.push_opacity(.85)
             snapshot.push_blur(s * .16)
@@ -204,17 +197,6 @@ class Loader(Gtk.Widget):
             snapshot.pop()
         cr = snapshot.append_cairo(bounds)
         self.paint(cr, s, t, False)
-        if self.burst_at is not None:
-            age = GLib.get_monotonic_time() / 1e6 - self.burst_at
-            if age > .55:
-                self.burst_at = None
-            else:
-                k = age / .55
-                r_, g, b = self.colors[1]
-                cr.set_source_rgba(r_, g, b, (1 - k) ** 2)
-                cr.set_line_width(s * .09 * (1 - k) + .5)
-                cr.arc(s / 2, s / 2, s * (.3 + .55 * (1 - (1 - k) ** 3)), 0, 2 * math.pi)
-                cr.stroke()
 
 
 class Aurora(Gtk.Widget):
@@ -227,7 +209,6 @@ class Aurora(Gtk.Widget):
         self.accent = rgb('#8f9bb0')
         self.energy = 0.0
         self.target = 0.0
-        self.flash = 0.0
         self.t = 0.0
         self.last = 0
         self.timer = None
@@ -242,15 +223,11 @@ class Aurora(Gtk.Widget):
         self.target = 1.0 if busy else 0.0
         self.wake()
 
-    def pulse(self):
-        self.flash = 1.0
-        self.wake()
-
     def wake(self):
         # The software renderer cannot afford full-window gradients every frame.
-        # Light only moves while there is something to show: work, or a finish flare.
+        # Work gently brightens the backdrop. When it ends, let the light settle.
         # Low priority, so terminal input is never starved by a redraw.
-        settled = self.target == 0 and self.flash == 0 and self.energy < .01
+        settled = self.target == 0 and self.energy < .01
         if (self.timer is None and self.get_mapped() and animations(self)
                 and not software(self) and not settled):
             self.last = GLib.get_monotonic_time()
@@ -266,11 +243,10 @@ class Aurora(Gtk.Widget):
         dt = min(.1, (now - self.last) / 1e6)
         self.last = now
         self.energy += (self.target - self.energy) * min(1, dt * 2.2)
-        self.flash = max(0.0, self.flash - dt * 1.4)
         # Light drifts slowly at rest and moves with more energy while working.
         self.t += dt * (.12 + .55 * self.energy)
         self.queue_draw()
-        if self.energy < .01 and self.target == 0 and self.flash == 0:
+        if self.energy < .01 and self.target == 0:
             self.energy = 0.0
             self.timer = None
             return False
@@ -281,12 +257,12 @@ class Aurora(Gtk.Widget):
         if w <= 0 or h <= 0:
             return
         t = self.t
-        e, f = self.energy, self.flash
+        e = self.energy
         blobs = (
             (self.base, .18 + .12 * math.sin(t * .7), .05 + .06 * math.cos(t * .5), .62, .10 + .05 * e),
-            (self.accent, .82 + .1 * math.cos(t * .6), .96 + .04 * math.sin(t * .8), .70, .07 + .13 * e + .18 * f),
+            (self.accent, .82 + .1 * math.cos(t * .6), .96 + .04 * math.sin(t * .8), .70, .07 + .13 * e),
             (mix(self.base, self.accent, .5), .55 + .25 * math.sin(t * .42 + 2), .45 + .2 * math.cos(t * .37),
-             .45, .03 + .07 * e + .08 * f),
+             .45, .03 + .07 * e),
         )
         for color, x, y, radius, alpha in blobs:
             r = max(w, h) * radius
@@ -387,10 +363,12 @@ class Slide(Gtk.Widget):
         goal = 1.0 if shown else 0.0
         if goal == self.goal:
             return
+        self.progress = max(0.0,min(1.0,self.eased()))
         self.goal = goal
+        # Reverse from the visible, eased position when toggled mid-flight.
         self.origin = self.progress
         self.child.set_child_visible(True)
-        if not animate or not animations(self) or not self.get_mapped():
+        if self.origin==goal or not animate or not animations(self) or not self.get_mapped():
             self.progress = goal
             self.finish()
             return

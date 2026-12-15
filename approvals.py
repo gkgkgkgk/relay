@@ -61,7 +61,7 @@ class Option:
 
     @property
     def negative(self):
-        return bool(re.match(r'(?:no|deny|reject|cancel|decline|skip|abort|dismiss)\b', self.label, re.I))
+        return bool(re.match(r'(?:no|deny|reject|cancel|decline|skip|abort|dismiss|exit|quit)\b', self.label, re.I))
 
     @property
     def always(self):
@@ -92,7 +92,7 @@ class Menu:
 
     @property
     def signature(self):
-        return (self.question, tuple((o.number, o.label) for o in self.options))
+        return (self.kind, self.question, self.context, self.tabs, tuple((o.number, o.label, o.checked) for o in self.options))
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ class SlashMenu:
 
     @property
     def selected_index(self):
-        return next((i for i, item in enumerate(self.items) if item.selected), 0)
+        return next((i for i, item in enumerate(self.items) if item.selected), None)
 
     @property
     def signature(self):
@@ -160,7 +160,7 @@ def _extract_header(lines, raw, first):
     if not tabs and context and _TAB_BAR.search(context[0]):
         tabs = context.pop(0)
     start = top if top is not None else (q if q is not None else first)
-    return question, '\n'.join(context[-8:]), start, tabs
+    return question, '\n'.join(line for line in context if line!=tabs), start, tabs
 
 
 def _parse_numbered(lines, raw, tail, offset):
@@ -174,11 +174,14 @@ def _parse_numbered(lines, raw, tail, offset):
     # The last contiguous block of numbered rows (wrapped labels or blanks may sit between).
     block = [found[-1]]
     for item in reversed(found[:-1]):
-        if block[0][0] - item[0] > 4:
+        if int(block[0][1][2])==1 or block[0][0] - item[0] > 4:
             break
         block.insert(0, item)
     numbers = [int(m[2]) for _, m in block]
     if numbers != list(range(1, len(numbers) + 1)) or len(numbers) < 2:
+        return None
+    # Completed prompts left above a new composer aren't live approvals.
+    if any(re.match(r'^\s*[❯›>]($|\s)',l) for l in tail[block[-1][0]+1:]):
         return None
     marked = [bool(m[1]) for _, m in block]
     if marked.count(True) != 1:
@@ -272,7 +275,7 @@ def parse(screen, window=28):
     return _parse_numbered(lines, raw, tail, offset) or _parse_unnumbered(lines, raw, tail, offset)
 
 
-def parse_slash(screen, cursor=None, bg_lines=None):
+def parse_slash(screen, cursor=None, bg_lines=None, colors=None):
     """Parse an active CLI slash-command popup rendered above or below the `/` prompt."""
     lines = screen.splitlines()
     if not lines:
@@ -280,6 +283,8 @@ def parse_slash(screen, cursor=None, bg_lines=None):
     row = None
     if cursor and cursor[1].strip():
         target = cursor[1].strip()
+        if re.match(r'^[❯›>](?:\s|$)',target) and not _PROMPT_LINE.match(target):
+            return None
         row = next((i for i in range(len(lines) - 1, -1, -1)
                     if lines[i].strip() == target and _PROMPT_LINE.match(lines[i])), None)
     if row is None:
@@ -297,6 +302,7 @@ def parse_slash(screen, cursor=None, bg_lines=None):
     def collect(indices):
         items = []
         first_idx = None
+        styles = []
         for i in indices:
             raw_line = _clean(lines[i])
             if not raw_line.strip():
@@ -315,6 +321,7 @@ def parse_slash(screen, cursor=None, bg_lines=None):
                 key = raw_line.strip()
                 sel = bool(mark) or bool(bg_lines and key in bg_lines)
                 items.append(SlashItem(cmd, desc, sel))
+                styles.append((colors or {}).get(key))
                 if first_idx is None:
                     first_idx = i
             elif items and raw_line.startswith('   '):
@@ -323,6 +330,11 @@ def parse_slash(screen, cursor=None, bg_lines=None):
                 items[-1] = SlashItem(prev.command, (prev.description + ' ' + raw_line.strip()).strip(), prev.selected)
             elif items:
                 break
+        # Some TUIs indicate selection with one unique foreground color.
+        if not any(item.selected for item in items) and sum(bool(c) for c in styles)==1 and len(items)>1:
+            idx = next(k for k,c in enumerate(styles) if c)
+            item = items[idx]
+            items[idx] = SlashItem(item.command,item.description,True)
         return items, first_idx
 
     # Check BELOW the prompt first (Claude Code & Antigravity), then ABOVE (Codex).
@@ -335,8 +347,9 @@ def parse_slash(screen, cursor=None, bg_lines=None):
         start = row - len(items)
     if not items:
         return SlashMenu(query, (), row)
-    if not any(i.selected for i in items):
-        items[0] = SlashItem(items[0].command, items[0].description, True)
+    # Highlight and background can briefly disagree during a repaint.
+    if sum(i.selected for i in items)>1:
+        items = [SlashItem(i.command,i.description,False) for i in items]
     return SlashMenu(query, tuple(items), start)
 
 

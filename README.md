@@ -32,31 +32,29 @@ Ctrl Space opens the project switcher. Search by project, path, name, process or
 
 ## Live agent view
 
-Start Claude Code, Codex or Antigravity in a terminal. Relay opens the agent view automatically for recognized agents. Detected approval menus appear as a card in the agent view, and other prompts it cannot read return to the raw CLI. If the foreground process is a shell or Relay cannot identify the agent, Live opens in read-only mode. Press Escape to type in the terminal. The shared view renders the current terminal screen as the CLI redraws it, with a distinct activity symbol and accent for each agent. Updates follow the display frame clock. A CLI that buffers its response will still appear in bursts. Use **Escape** for the original terminal, scrollback, approval prompts and native menus.
+Run Claude Code, Codex or Antigravity as usual. The CLI owns the session and handles commands, permissions, tools and model requests. Relay reads its terminal screen and displays an agent-specific view. Shells and unrecognized programs stay in VTE. The view updates on the display frame clock, so a CLI that buffers output still appears in bursts.
 
 Live renders basic Markdown, unified diffs and up to ten local images inside the working directory. Paste a screenshot or copied image with **Ctrl V** or **Ctrl Shift V**, or drag local image files into the agent pane. Attachments appear as removable thumbnails above your text. Click × to remove one. Up to ten images are allowed per draft. Clipboard images are saved as private temporary PNGs until Relay exits. Sending or transferring the draft passes quoted local file references to the CLI. These can appear in raw terminal output and CLI history. The agent must be able to read the files. Adding an image does not submit the draft. Use **Aa** to change the font, size and motion for this session. **Ctrl Shift M** opens the separate Markdown reader from the terminal.
 
-Prompts (including multiline prompts) have a unified shaded background in the transcript. While an agent works, a per-harness aurora loader, a consistent shimmering thinking pill (with elapsed time and parsed tokens, hiding raw CLI spinner lines), and a stop button appear above the input, and the window's backdrop light brightens. Background tabs that finish without needing approval get an unread dot in the tab bar and sidebar. Working tabs carry a liquid fill and a breathing glow.
+### Reading and replying
 
-**Queueing, stop, and history.** Press **Enter** to send single-line or multiline prompts directly (**Shift Enter** adds a newline). While an agent is working, sending queues your follow-up message in a strip above the input where you can cancel any queued item before it sends; click the stop icon (or press **Escape**) to interrupt the active turn. Press **Up / Down** in the input bar to cycle through previously sent prompts.
+- **Thinking pill** shows the CLI's current activity verb, time and token count when available. Relay removes recognized spinner rows from the displayed transcript. Each harness has a distinct animated ring and working-tab highlight. Only a successful prompt submission pulses the input border. A dot marks unread output when work settles outside the focused tab. Requests for intervention go to Attention.
+- **Enter** sends a draft after Relay verifies the foreground agent, an empty prompt and the echoed text or paste indicator. **Shift Enter** adds a line. If Relay cannot verify a paste, check the input before pressing Enter again. **Ctrl Enter** with a draft transfers it for manual review. With an empty draft it opens command and file actions. **Up / Down** recall sent prompts and restore an unfinished draft.
+- **Queue** a follow-up by pressing Enter during work. Cancel with ×. Queued messages stay with their session and can send while another tab is active. **Escape** or the stop icon interrupts work and pauses the queue. A second stop within 2.5 seconds sends Ctrl C if still working. Resume with the play button.
+- **Scroll** up to pause following output. Return to the bottom to follow again. Page Up and Page Down also work from the composer. Relay keeps up to 50,000 displaced lines per session when screens overlap. Full redraws and resizes can obscure intermediate lines.
+- **Voice** works in all three agent views. Hold the mic and release to append text to the draft. The Nix runtime includes PipeWire, whisper.cpp and the English tiny model. Set `RELAY_VOICE_MODEL` to use another compatible local model. Audio stays local and temporary recordings are deleted after processing. Recording stops on focus loss or after two minutes. With Claude voice enabled, holding Space on an empty draft also starts local dictation. The CLI's own commands remain available through slash input.
 
-**Unified usage.** Click the usage icon in the header bar or press **Ctrl Shift U** to view local rate-limit windows, reset times, and 24h / 7-day activity across Claude Code, Codex and Antigravity in one place.
+### Commands and approvals
 
-**Interactive menus.** Approvals, pickers, multi-choice checkbox forms and slash command lists render as clean native cards and palettes with keyboard and click navigation, falling back safely to the raw PTY for unrecognized screens.
+Type **/** in an empty draft to see the CLI's own completions. Relay renders recognized commands, choices, checkbox forms and section tabs as GTK controls. Arrow keys, Tab, Space, Enter and Escape go to the live CLI as appropriate. When Relay cannot identify the selection, use keyboard navigation. Unfamiliar interactive screens stay in the transcript with keyboard input routed to the CLI.
 
-Tabs and sidebar rows show the chat's title with the harness as a subtitle. Titles come from the same local indexes as Chats and refresh every 15 seconds.
+Answer approvals in chat, the sidebar of any window or **Attention** (Ctrl Shift A). Enter confirms the highlighted option. A digit chooses a numbered option. In Attention, Ctrl Enter opens the chat. A click on another option steps the CLI selection and waits for a matching redraw before confirming. A changed question, command or option list cancels the pending action.
 
-**Voice.** With Claude Code dictation enabled (`/voice`, hold mode), hold Space in an empty draft or hold the mic button. Relay streams the held key to Claude, which records and transcribes. The transcript then moves into Relay's draft and Claude's input is cleared with Ctrl U. The mic button for Codex runs its `/voice` command.
+Running `claude --resume`, `codex resume` or `agy --conversation` without an ID opens Chats filtered by harness. Choose a conversation to resume it in that shell. Escape leaves the CLI picker open. Chat titles come from the local indexes, with the first sent prompt as a fallback. The harness appears below the title.
 
-**Approvals from anywhere.** An approval menu appears as the same card in three places: in the chat, in the Attention list (Ctrl Shift A) and under the session in the sidebar of every window. The sidebar shows short labels: Yes, Always and No. In the chat, keys go to the CLI, so ↑ ↓ and Enter work as they do in the terminal, and the card follows the CLI's highlight. The chat transcript stops above the menu, so the request appears once. In Attention, a digit answers with that option, Enter confirms the highlighted option (marked ↵) and Ctrl Enter opens the chat. Clicking an option or pressing a digit moves the agent's selection one arrow key at a time, re-reads the screen to confirm the highlighted option, and only then presses Enter. If the menu changed, nothing is sent.
+### Status and usage
 
-**Resume pickers.** Running `claude --resume`, `codex resume` or `agy --conversation` without an ID opens Relay's Chats dialog filtered to that harness. Choosing a chat exits the native picker and resumes it in the same tab. Escape leaves the native picker untouched.
-
-**CLI colors.** Lines the CLI draws in a single color, such as usage-limit warnings, keep that color in the shared view and the pinned status line. Disable motion with **Aa**. AGY login, trust and selection screens use native terminal controls.
-
-The mouse wheel moves through Live in terminal-sized steps. Page Up and Page Down work from the prompt. Scrolling up pauses following until you reach the bottom. Live keeps up to 1,500 displaced lines in memory per session when successive screens overlap. Full redraws and resizes can obscure intermediate lines. Escape opens the original CLI and its own scrollback.
-
-**Shift Enter** adds a line. **Enter** sends single-line or multiline drafts directly (or queues them while the agent is working) when Relay recognizes the foreground agent, sees an empty prompt at the bottom and can verify the echoed text or paste chip. If verification fails, check the terminal before retrying because the draft may already be pasted. **Ctrl Enter** pastes a draft for manual review. With an empty draft it opens command and file actions. Unsent drafts stay with their tab.
+The fixed footer keeps recognized limit messages outside the transcript. Single-color lines retain legible CLI colors. Usage warnings without a readable color get an amber fallback. **Ctrl Shift U** opens local usage for all three harnesses. Provider coverage varies. Claude token figures sample recent log entries. Codex and Antigravity show lifetime totals for chats active within each period. Only locally reported quota windows appear. A missing meter means the data was unavailable.
 
 ## Activity
 
@@ -114,4 +112,10 @@ The Chats launcher passes formatting instructions to Claude Code and to Codex wh
 
 ## Build
 
-Run `nix build --impure -f package.nix` to create `result/bin/relay` and a desktop entry under `result/share/applications`. Run `runtime/bin/relay-python -m unittest` for offline history and handoff fixtures. The graphical smoke test additionally exercises command execution, review and a handoff to a stand-in CLI.
+Run `nix build --impure -f package.nix` to create `result/bin/relay` and a desktop entry under `result/share/applications`.
+
+### Verifying CLI compatibility
+
+Relay follows the visible screen and foreground process. `activity.py` recognizes work indicators, `approvals.py` reads menu structure, and `interface.py` separates the transcript, draft and footer. A CLI update that changes its prompt layout, keyboard bindings or local history schema can need an adapter change. The tests cover representative screens and delayed repaints. When testing a new release, check the installed CLI's own trust and login prompts before sending anything.
+
+Run `runtime/bin/relay-python -m unittest` to check the parsers, queue delivery, file ownership, local usage readers and history fixtures. Use an isolated X display for `smoke.py`. It creates temporary projects, runs stand-in agents, and exercises keyboard navigation, remote approval, slash menus, attachments, follow mode, the thinking pill and handoffs. Set `RELAY_TEST_PACKAGE=1` to exercise the Nix build.

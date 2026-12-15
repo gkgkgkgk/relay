@@ -42,6 +42,11 @@ def steps():
         w.sidebar()
         yield 300
         assert w.side.get_mapped()
+    for _ in range(4):
+        w.sidebar()
+        yield 50
+    yield 340
+    assert w.side.get_mapped() and not w.strip.get_mapped()
     if os.environ.get('RELAY_MOUSE_TEST'):
         import runpy
         click = runpy.run_path(os.environ['RELAY_MOUSE_TEST'])['click']
@@ -220,6 +225,41 @@ sleep 10
                 assert meta and meta[0].has_tag(view.buf.get_tag_table().lookup('meta'))
             view.refresh()
             if provider=='claude':
+                # Exercise native interactive surfaces without sending a live approval.
+                with patch.object(w,'visible_text',return_value='Earlier reply\nDo you want to proceed?\n  $ pytest\n❯ 1. Yes\n  2. No') as screen:
+                    view.refresh()
+                    yield 120
+                    assert view.choice.get_visible() and not view.panel.get_visible()
+                    assert 'Earlier reply' in view.last and '1. Yes' not in view.last
+                    # Confirm from another window and from the keyboard with a fake PTY.
+                    with patch.object(src,'screen',return_value=screen.return_value), patch.object(src.term,'feed_child') as feed:
+                        import approvals
+                        previous = other.active
+                        compact = other.approval_card(src,compact=True,menu=view.current_menu)
+                        compact.get_last_child().get_first_child().get_child().emit('clicked')
+                        feed.assert_called_once_with(approvals.ENTER)
+                        assert other.active is previous and w.active is src
+                        src.confirmed = None
+                        assert w.key(None,Gdk.KEY_Return,0,0)
+                        assert feed.call_count==2
+                        src.confirmed = None
+                    if os.environ.get('SHOT'):
+                        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-approval.png'],check=True)
+                    screen.return_value = 'Earlier reply\nWhich options?\n❯ 1. [x] One\n  2. [ ] Two\nSpace to toggle · Enter to submit'
+                    view.refresh()
+                    assert view.current_menu.multi and not view.panel.get_visible()
+                    src.direct = 'slash'
+                    screen.return_value = 'Earlier reply\n❯ /co\n  /cost  Check usage\n❯ /config  Settings'
+                    with patch.object(src,'cursor_line',return_value=(5,'❯ /co')):
+                        view.refresh()
+                        yield 120
+                        assert view.slash_box.get_visible() and not view.panel.get_visible()
+                        assert view.current_slash.selected_index==1 and not view.choice.get_visible()
+                        if os.environ.get('SHOT'):
+                            subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-slash.png'],check=True)
+                    screen.return_value = 'Earlier reply\n❯ '
+                    view.refresh()
+                    assert not src.direct and view.bottom.get_visible()
                 logo = ' ▐▛███▛█   Claude Code\n▝▜██████▀  Model\n ▝▝   ▝▝   Folder'
                 with patch.object(w,'visible_text',return_value=logo+'\n❯ ') as screen:
                     view.refresh()
@@ -279,22 +319,41 @@ sleep 10
             app.poll()
             view.indicator()
             yield 80
-            phase=view.wave.t
+            phase=view.pill_loader.t
             yield 90
-            assert view.wave.get_visible() and phase!=view.wave.t,(phase,view.wave.t,src.state,view.wave.get_visible(),view.get_mapped())
+            assert view.pill_loader.get_visible() and phase!=view.pill_loader.t,(phase,view.pill_loader.t,src.state,view.pill_loader.get_visible(),view.get_mapped())
             assert view.pill.shown and view.pill_words=='Thinking','working pill hidden'
+            assert not view.pill_text.get_layout().is_ellipsized()
+            adj = view.scroll.get_vadjustment()
+            assert view.follow and adj.get_value()+adj.get_page_size()>=adj.get_upper()-1,(
+                provider,adj.get_value(),adj.get_page_size(),adj.get_upper(),view.follow)
+            assert not view.status.get_text()
             assert view.stop_btn.get_visible(),'stop button hidden while working'
             assert w.cache[('row',src)].liquid.active,'working row has no liquid'
             if provider=='claude':
+                with patch.object(w,'visible_text',return_value='Answer\n✽ Fermenting… (21s · 1.2k tokens)\n❯ '):
+                    view.refresh()
+                    view.indicator()
+                    assert view.pill_words=='Fermenting' and '1.2k tokens' in view.pill_meta.get_text()
+                    assert 'Fermenting' not in view.last and not view.status.get_text()
+                view.refresh()
                 # Queue a follow-up while working, then cancel it cleanly.
                 saved_draft = src.draft.get_text(*src.draft.get_bounds(),True)
                 saved_dropped = dict(src.dropped)
+                original = Path(tmp)/'example.png'
+                assert view.attachments.add_files([Gio.File.new_for_path(str(original))])
+                yield 110
                 src.draft.set_text('Queued follow-up\nsecond line')
                 w.send_live()
                 assert len(src.queue)==1 and view.queue_box.get_visible()
                 w.cancel_queued(src,src.queue[0]['id'])
                 assert not src.queue and not view.queue_box.get_visible()
-                src.dropped.update(saved_dropped)
+                assert original.exists() and all(path.exists() for path in saved_dropped.values())
+                assert view.attachments.strip.get_parent() is not None
+                for path in saved_dropped.values():
+                    assert view.attachments.add_files([Gio.File.new_for_path(str(path))])
+                yield 150
+                assert view.attachments.get_visible()
                 src.draft.set_text(saved_draft)
             if os.environ.get('SHOT'):
                 subprocess.run([os.environ['SHOT'],'-window','root',f'/tmp/relay-live-{provider}.png'],check=True)

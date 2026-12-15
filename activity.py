@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 import approvals
+from dataclasses import dataclass
 
 ATTENTION = {'approval', 'waiting', 'failed'}
 COLORS = {'working': '#86baff', 'approval': '#ffbe77', 'waiting': '#ebd58d',
@@ -25,11 +26,37 @@ def foreground(pid):
                 break
     return name, AGENTS.get(name)
 
+# Structural matcher for live CLI thinking/spinner lines across harnesses.
+_SPINNER_CHARS = r'✻✳✽✶✢·•◦⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◜◝◞◟●○◌◍◎✴✵✷✸✹✺✼✾✿❀❁❂❃❇❈❉❊❋'
 _THINKING_LINE = re.compile(
-    r'^[✻✳✽✶✢·•◦⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◜◝◞◟●○◌◍◎✴✵✷✸✹✺✼✾✿❀❁❂❃❇❈❉❊❋]\s+'
-    r'(?:[A-Za-z][A-Za-z0-9\s-]{1,36}(?:…|\.{3})|\S.{0,40}\([^)]*(?:\d+[ms]\b|tokens?|esc|interrupt|cancel|thinking)[^)]*\))',
+    rf'^\s*[{_SPINNER_CHARS}]\s+'
+    r'(?:(?P<verb>[A-Za-z][A-Za-z0-9\s-]{1,36})(?:…|\.{3})(?:\s*\((?P<meta1>[^)]*)\))?'
+    r'|(?P<verb2>[^(\n]{1,42}?)\s*\((?P<meta2>[^)]*(?:\d+[ms]\b|tokens?|esc|interrupt|cancel|thinking)[^)]*)\))\s*$',
     re.I,
 )
+_TOKENS_RE = re.compile(r'(?:[↑↓]\s*)?(\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?)',re.I)
+_ELAPSED_RE = re.compile(r'\b(\d+h\s*\d+m|\d+m\s*\d+s|\d+s)\b',re.I)
+
+
+@dataclass(frozen=True)
+class ThinkingInfo:
+    verb: str = ''
+    elapsed: str = ''
+    tokens: str = ''
+
+
+def parse_thinking_line(line):
+    """If `line` is a live CLI spinner/thinking status row, return ThinkingInfo."""
+    m = _THINKING_LINE.match(line.strip())
+    if not m:
+        return None
+    meta = m.group('meta1') or m.group('meta2') or ''
+    tok = _TOKENS_RE.search(meta)
+    el = _ELAPSED_RE.search(meta)
+    tokens = re.sub(r'\s+', ' ', tok[1].strip()) if tok else ''
+    elapsed = re.sub(r'\s+', ' ', el[1].strip()) if el else ''
+    verb = (m.group('verb') or m.group('verb2') or '').strip().rstrip('.…')
+    return ThinkingInfo(verb=verb,elapsed=elapsed,tokens=tokens)
 
 
 def infer(screen):
@@ -48,6 +75,6 @@ def infer(screen):
         return 'working'
     raw_tail = [re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$', '', l.strip()).strip()
                 for l in screen.splitlines() if l.strip()][-6:]
-    if any(_THINKING_LINE.match(s) for s in raw_tail):
+    if any(parse_thinking_line(s) for s in raw_tail):
         return 'working'
     return 'unknown'

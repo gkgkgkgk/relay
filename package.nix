@@ -10,12 +10,13 @@ let
     categories = [ "System" "TerminalEmulator" "Development" ];
     terminal = false;
   };
-in pkgs.runCommand "relay-0.14.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+in pkgs.runCommand "relay-0.14.1" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
   mkdir -p $out/{bin,lib/relay}
   cp ${./app.py} $out/lib/relay/app.py
   cp ${./chats.py} $out/lib/relay/chats.py
   cp ${./actions.py} $out/lib/relay/actions.py
   cp ${./motion.py} $out/lib/relay/motion.py
+  cp ${./dictation.py} $out/lib/relay/dictation.py
   cp ${./fx.py} $out/lib/relay/fx.py
   cp ${./approvals.py} $out/lib/relay/approvals.py
   cp ${./usage.py} $out/lib/relay/usage.py

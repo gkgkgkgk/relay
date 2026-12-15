@@ -3,16 +3,17 @@ from dataclasses import dataclass
 import re
 import math
 import attachments
+from dictation import Voice
 import agy_prompt
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse,unquote
 import gi
 gi.require_version('Gtk','4.0')
-gi.require_version('Graphene','1.0')
-from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf, Graphene
+from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
 from preview import IMAGES
 import actions
 import approvals
+from activity import parse_thinking_line
 import fx
 import html as _html
 import json
@@ -44,37 +45,6 @@ _HINT = re.compile(r'^(?:Try ["“\']|Ask Codex\b|Type (?:a |your |/)|Press |Imp
 _FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrupt|shift\+tab to cycle|[⏵▶]+ .*?mode on|← for .*?shortcuts|(?:gpt-|o[1-9]-|codex-|claude-|gemini-).*?[·•]|\d+% context left)',re.I)
 _ART = re.compile(r'[\u2580-\u259f]{2,}|[╭╮╰╯┌┐└┘│]')
 _PASTE_CHIP = re.compile(r'\[Pasted\s+(?:text|content|image|clipboard)[^\]]*\]',re.I)
-
-# Structural matcher for live CLI thinking/spinner lines across harnesses.
-_SPINNER_CHARS = r'✻✳✽✶✢·•◦⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◜◝◞◟●○◌◍◎✴✵✷✸✹✺✼✾✿❀❁❂❃❇❈❉❊❋'
-_THINKING_LINE = re.compile(
-    rf'^\s*[{_SPINNER_CHARS}]\s+'
-    r'(?:(?P<verb>[A-Za-z][A-Za-z0-9\s-]{1,36})(?:…|\.{3})(?:\s*\((?P<meta1>[^)]*)\))?'
-    r'|(?P<verb2>[^(\n]{1,42}?)\s*\((?P<meta2>[^)]*(?:\d+[ms]\b|tokens?|esc|interrupt|cancel|thinking)[^)]*)\))\s*$',
-    re.I,
-)
-_TOKENS_RE = re.compile(r'(?:[↑↓]\s*)?(\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?)',re.I)
-_ELAPSED_RE = re.compile(r'\b(\d+h\s*\d+m|\d+m\s*\d+s|\d+s)\b',re.I)
-
-
-@dataclass(frozen=True)
-class ThinkingInfo:
-    elapsed: str = ''
-    tokens: str = ''
-
-
-def parse_thinking_line(line):
-    """If `line` is a live CLI spinner/thinking status row, return ThinkingInfo."""
-    m = _THINKING_LINE.match(line.strip())
-    if not m:
-        return None
-    meta = m.group('meta1') or m.group('meta2') or ''
-    tok = _TOKENS_RE.search(meta)
-    el = _ELAPSED_RE.search(meta)
-    tokens = re.sub(r'\s+', ' ', tok[1].strip()) if tok else ''
-    elapsed = re.sub(r'\s+', ' ', el[1].strip()) if el else ''
-    return ThinkingInfo(elapsed=elapsed, tokens=tokens)
-
 
 def prompt_row(screen,cursor=None):
     """Find the bottom prompt without interpreting model/status rows as a draft."""
@@ -125,7 +95,7 @@ def prompt_is_empty(screen,cursor,brand):
     return val == '' or claude_suggestion(screen,cursor,brand)
 
 
-def echoed(screen,cursor,expected):
+def echoed(screen,cursor,expected,allow_chip=True):
     """Match a single-line or multiline draft, including wraps and CLI paste chips."""
     expected = expected.strip()
     if not expected:
@@ -161,41 +131,21 @@ def echoed(screen,cursor,expected):
     if agy_prompt.needs_terminal(screen):
         return False
     lines = [line.replace('\xa0',' ').rstrip() for line in screen.splitlines()]
-    bottom = '\n'.join(lines[-24:])
-    if _PASTE_CHIP.search(bottom):
-        return True
-    # Locate the last prompt block and check that all non-empty expected lines appear in order.
-    prompt_idx = None
-    for i in range(len(lines)-1,max(-1,len(lines)-24),-1):
-        if _PROMPT.fullmatch(lines[i].strip()):
-            prompt_idx = i
-            break
-    if prompt_idx is None:
-        return False
-    block = []
-    m0 = _PROMPT.fullmatch(lines[prompt_idx].strip())
-    if m0 and m0[1].strip():
-        block.append(m0[1].strip())
-    for line in lines[prompt_idx+1:]:
-        s = line.strip()
-        if not s or _RULE.fullmatch(s) or _FOOTER.match(s):
-            break
-        block.append(s)
-    joined = ' '.join(block)
-    wanted = [part.strip() for part in expected.splitlines() if part.strip()]
-    pos = 0
-    for part in wanted:
-        idx = joined.find(part,pos)
-        if idx==-1:
-            # Tolerate hard-wrapped whitespace inside long lines.
-            compact_joined = re.sub(r'\s+','',joined[pos:])
-            compact_part = re.sub(r'\s+','',part)
-            if compact_part not in compact_joined:
-                return False
-            pos += max(1,len(part)//2)
-        else:
-            pos = idx+len(part)
-    return bool(wanted)
+    # A paste chip in an earlier turn must never submit a different draft.
+    for i in range(len(lines)-1,-1,-1):
+        m = _PROMPT.fullmatch(lines[i].strip())
+        if not m:
+            continue
+        block = [m[1].strip()]
+        for line in lines[i+1:]:
+            if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
+                break
+            if line.strip():
+                block.append(line.strip())
+        if allow_chip and len(block)==1 and _PASTE_CHIP.fullmatch(block[0]):
+            return True
+        return re.sub(r'\s+','',''.join(block))==re.sub(r'\s+','',expected)
+    return False
 
 
 def mask_images(text,refs):
@@ -208,9 +158,8 @@ def mask_images(text,refs):
     return re.sub(r'"(?:[^"\\]|\\.)*"',replace,text)
 
 
-_LIMIT = re.compile(r'^(?:[⚠!△]\ufe0f?\s*)?(?:(?:you(?:\x27ve| have)?\s+)?(?:hit |reached |approaching )?(?:your |the )?(?:usage |rate |weekly |daily |session |5h |[0-9]+[- ]hour )?limits?\b|(?:less than |under )?\d+%\s+(?:of |context |left|remaining)|(?:context|tokens?|weekly|5h)\s*[:·]?\s*\d+%)',re.I)
+_LIMIT = re.compile(r'^(?:[⚠!△]\ufe0f?\s*)?(?:(?:you(?:[\x27’]ve| have)?\s+)?(?:hit |reached |approaching )?(?:your |the )?(?:usage |rate |weekly |daily |session |5h |[0-9]+[- ]hour )?limits?\b|(?:less than |under )?\d+%\s+(?:of |context |left|remaining)|(?:context|tokens?|weekly|5h)\s*[:·]?\s*\d+%)',re.I)
 _META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brewed for|cooked for|churned for|thought for|elapsed|finished in|completed in|compacted conversation|context compacted|background terminal|ran \d+ commands?|explored \d+ files?)\b',re.I)
-_CHOICE = re.compile(r'(?:↑/↓|↑↓|↵|enter to (?:select|confirm|submit)|esc to (?:cancel|go back)|space to toggle)',re.I)
 
 
 def parse_screen(text,cursor=None):
@@ -274,6 +223,20 @@ def split_screen(text,cursor=None):
 
 def response(text,cursor=None):
     return split_screen(text,cursor)[0]
+
+
+def input_field(screen,cursor):
+    """Extract the live editable prompt without duplicating any previous turns."""
+    rows = screen.rstrip().splitlines()
+    for i in range(len(rows)-1,-1,-1):
+        if _PROMPT.fullmatch(rows[i].strip()):
+            field = [rows[i].strip()]
+            for line in rows[i+1:]:
+                if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
+                    break
+                field.append(line.rstrip())
+            return '\n'.join(field).rstrip()
+    return ''
 
 
 def command_panel(screen,cursor):
@@ -402,11 +365,19 @@ _TOKEN = re.compile(r'<(/?)(\w+)([^>]*)>|([^<]+)')
 _FONT = re.compile(r'color="?(#[0-9a-fA-F]{6})')
 _BG = re.compile(r'background-color:\s*(#[0-9a-fA-F]{6})',re.I)
 _BULLET = re.compile(r'^\s*[⏺●•]\ufe0f?\s+')
-_LEVELS = re.compile(r'^[\u2580-\u259f\s]*$')
 
 
 def line_key(line):
     return _BULLET.sub('',line).strip()
+
+
+def status_color(line,colors):
+    key = line_key(line)
+    if key in colors:
+        return colors[key]
+    if _LIMIT.match(key) and re.search(r'limit|quota',key,re.I):
+        return '#f4ad70'
+    return None
 
 
 def normalize_color(hexcode):
@@ -513,214 +484,12 @@ def claude_voice():
     return claude_voice_config()[0]
 
 
-def prompt_text(screen,cursor=None):
-    """The whole agent draft, including continuation rows of a wrapped prompt."""
-    row,value = prompt_row(screen,cursor)
-    if row is None or not value:
-        return value
-    lines = screen.splitlines()
-    for line in lines[row+1:]:
-        if not line.strip() or _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
-            break
-        if line.startswith('  ') or line.startswith('\t'):
-            value += ' '+line.strip()
-        else:
-            break
-    return value
-
-
-class Voice:
-    """Dictation through the CLI itself: Relay streams a held Space and collects the text."""
-    def __init__(self,view):
-        self.view = view
-        self.holding = False
-        self.presses = 0
-        self.state = None
-        self.repeat = None
-        self.poll = None
-        self.toggled = False
-        self.started = 0
-        self.last = None
-        self.stable = 0
-        self.quiet = 0
-
-    @property
-    def session(self):
-        return self.view.session
-
-    def available(self):
-        s = self.session
-        return (self.view.brand.provider=='claude' and bool(s.pid) and not s.direct
-                and s.state not in ('approval','working') and claude_voice())
-
-    def _ready_prompt(self):
-        screen = self.view.window.visible_text()
-        cursor = self.session.cursor_line()
-        return prompt_is_empty(screen,cursor,self.view.brand)
-
-    def _tick_space(self):
-        if not self.holding:
-            self.repeat = None
-            return False
-        self.presses += 1
-        self.session.term.feed_child(b' ')
-        return True
-
-    def hold(self,from_key=False):
-        if not self.holding:
-            if not self.available() or not self._ready_prompt():
-                return False
-            self.stop_poll()
-            self.holding,self.presses,self.state = True,0,'listening'
-            self.view.indicator()
-            self.presses += 1
-            self.session.term.feed_child(b' ')
-            # Stream spaces on our own cadence so dictation activates immediately without waiting for OS key-repeat delay.
-            if self.repeat is None:
-                self.repeat = GLib.timeout_add(33,self._tick_space)
-            return True
-        # Deduplicate OS key-repeat events while our own repeat timer is driving the hold.
-        if not from_key:
-            self.presses += 1
-            self.session.term.feed_child(b' ')
-        return True
-
-    def release(self):
-        if self.repeat:
-            GLib.source_remove(self.repeat)
-            self.repeat = None
-        if not self.holding:
-            return
-        self.holding = False
-        if self.presses<3:
-            # A tap, not a hold. Remove the stray space from the CLI.
-            self.session.term.feed_child(b'\x7f'*self.presses)
-            self.state = None
-            self.view.indicator()
-            return
-        self.begin_poll()
-
-    def begin_poll(self):
-        self.stop_poll()
-        self.state = 'transcribing'
-        self.started = GLib.get_monotonic_time()
-        self.last,self.stable,self.quiet = None,0,0
-        self.poll = GLib.timeout_add(120,self.check)
-        self.view.indicator()
-
-    def button_down(self,*_):
-        if self.view.brand.provider=='codex':
-            return
-        enabled,mode = claude_voice_config()
-        if not enabled:
-            self.view.window.notice('Turn on dictation in Claude with /voice, then hold the mic or Space.')
-            return
-        if not self.available():
-            self.view.window.notice('Wait for Claude to finish before dictating.')
-            return
-        if mode=='toggle':
-            if self.toggled:
-                self.toggled = False
-                self.session.term.feed_child(b' ')
-                self.begin_poll()
-            elif self._ready_prompt():
-                self.toggled = True
-                self.state = 'listening'
-                self.session.term.feed_child(b' ')
-                self.view.indicator()
-            else:
-                self.view.window.notice('Clear the Claude prompt before starting dictation.')
-            return
-        if not self.hold():
-            self.view.window.notice('Wait for an empty Claude prompt to dictate.')
-
-    def button_up(self,*_):
-        if self.view.brand.provider=='codex':
-            s = self.session
-            screen = self.view.window.visible_text()
-            if self.state=='listening':
-                # Second click stops Codex voice and collects the transcript.
-                s.term.feed_child(b'\r')
-                self.begin_poll()
-                return
-            if s.pid and s.state not in ('working','approval') and prompt_is_empty(screen,s.cursor_line(),self.view.brand):
-                self.state = 'listening'
-                self.view.indicator()
-                s.term.feed_child(b'/voice')
-                GLib.timeout_add(180,lambda: (s.term.feed_child(b'\r'),self.begin_poll()) and False)
-            else:
-                self.view.window.notice('Wait for the Codex prompt to start voice.')
-            return
-        _,mode = claude_voice_config()
-        if mode=='toggle':
-            return
-        self.release()
-
-    def stop_poll(self):
-        if self.poll:
-            GLib.source_remove(self.poll)
-            self.poll = None
-
-    def finish(self,message=None):
-        self.poll = None
-        self.state = None
-        self.toggled = False
-        self.view.indicator()
-        if message:
-            self.view.window.notice(message)
-        return False
-
-    def check(self):
-        if not self.view.running:
-            self.poll = None
-            return False
-        screen = self.view.window.visible_text()
-        cursor = self.session.cursor_line()
-        tail = '\n'.join(screen.rstrip().splitlines()[-10:]).lower()
-        elapsed = (GLib.get_monotonic_time()-self.started)/1e6
-        text = '' if claude_suggestion(screen,cursor,self.view.brand) else (prompt_text(screen,cursor) or '')
-        if (_LEVELS.fullmatch(text) or 'listening' in tail or 'recording' in tail
-                or re.fullmatch(r'[\s\u2580-\u259f●○🎤\d:.-]*',text)):
-            text = ''
-        if text:
-            self.stable = self.stable+1 if text==self.last else 0
-            self.last = text
-            if self.stable>=3:
-                self.take(text)
-                return self.finish()
-            return True
-        self.quiet += 1
-        if elapsed>25 or (elapsed>5 and 'listening' not in tail and 'transcrib' not in tail and 'recording' not in tail):
-            return self.finish('No speech detected.' if 'no speech' in tail else None)
-        return True
-
-    def take(self,text):
-        # Move the transcript into Relay's draft and clear the CLI input.
-        buf = self.session.draft
-        end = buf.get_end_iter()
-        existing = buf.get_text(buf.get_start_iter(),end,True)
-        buf.insert(end,(' ' if existing and not existing.endswith((' ','\n')) else '')+text)
-        term = self.session.term
-        term.feed_child(b'\x15')
-        tries = [0]
-        def verify():
-            if prompt_is_empty(self.view.window.visible_text(),self.session.cursor_line(),self.view.brand):
-                return False
-            tries[0] += 1
-            term.feed_child(b'\x15')
-            return tries[0]<3
-        GLib.timeout_add(260,verify)
-        self.view.editor.grab_focus()
-
-
-FRAMES = {'claude':('✳','✻','✽','✶'), 'codex':('◜','◝','◞','◟'), 'agy':('◐','◓','◑','◒')}
-
-
 class Scrollback:
     """Keep lines pushed off an agent screen, ignoring full-screen repaints."""
     def __init__(self):
         self.previous = []
         self.history = []
+        self.discarded = 0
         self.columns = None
 
     def capture(self,text,columns):
@@ -739,60 +508,23 @@ class Scrollback:
                 if (n>=2 and any(s.strip() for s in lines[:n]) or
                         n==1 and len(lines[0].strip())>=12 and offset==len(old)-1):
                     self.history.extend(old[:offset])
-                    if len(self.history)>1500:
-                        self.history = self.history[-1500:]
+                    if len(self.history)>50000:
+                        self.discarded += len(self.history)-50000
+                        self.history = self.history[-50000:]
                     break
             else:
                 # A fresh user turn can replace the entire alternate screen.
                 if (old[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0] not in old
                         and not any(line in old for line in lines if line.strip())):
                     self.history.extend(old)
-                    if len(self.history)>1500:
-                        self.history = self.history[-1500:]
+                    if len(self.history)>50000:
+                        self.discarded += len(self.history)-50000
+                        self.history = self.history[-50000:]
         self.previous,self.columns = lines,columns
 
     def update(self,text,columns):
         self.capture(text,columns)
         return '\n'.join(self.history+text.splitlines())
-
-
-class Transcript(Gtk.TextView):
-    """Keep a partial row from peeking through at the top without chopping ascenders.
-
-    GTK repaints only where render nodes changed, measured by each line's text
-    bounds. When text or scroll changes, an invisible full-size seal forces a
-    clean repaint. When the top visual line is scrolled partway out, clip cleanly
-    above the next visual line's ascenders (with 2px headroom) so glyph tops are
-    never shaved off.
-    """
-    _SEAL = (Gdk.RGBA(red=0,green=0,blue=0,alpha=.0011),Gdk.RGBA(red=0,green=0,blue=0,alpha=.0012))
-
-    def do_snapshot(self,snapshot):
-        visible = self.get_visible_rect()
-        buf = self.get_buffer()
-        key = (getattr(buf,'generation',0),visible.y,visible.height,visible.width)
-        if key!=getattr(self,'seal_key',None):
-            self.seal_key = key
-            self.seal = 1-getattr(self,'seal',0)
-        snapshot.append_color(self._SEAL[getattr(self,'seal',0)],Graphene.Rect().init(0,0,self.get_width(),self.get_height()))
-        _,it = self.get_iter_at_location(visible.x+1,visible.y)
-        rect = self.get_iter_location(it)
-        cut = rect.y+rect.height-visible.y
-        if rect.y<visible.y-2 and 0<cut<64 and rect.height<80:
-            nxt = it.copy()
-            clip_buf_y = rect.y+rect.height
-            if self.forward_display_line(nxt):
-                nrect = self.get_iter_location(nxt)
-                if nrect.y > rect.y:
-                    # Leave 2px headroom above the next line's glyph ascenders.
-                    clip_buf_y = max(rect.y+rect.height, nrect.y-2)
-            _,y = self.buffer_to_window_coords(Gtk.TextWindowType.WIDGET,0,clip_buf_y)
-            y = max(0,y)
-            snapshot.push_clip(Graphene.Rect().init(0,y,self.get_width(),max(0,self.get_height()-y)))
-            Gtk.TextView.do_snapshot(self,snapshot)
-            snapshot.pop()
-        else:
-            Gtk.TextView.do_snapshot(self,snapshot)
 
 
 class PromptEditor(Gtk.TextView):
@@ -827,11 +559,9 @@ class LiveView(Gtk.Box):
         header.append(title)
         self.status = Gtk.Label(xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
         self.status.add_css_class('small')
-        self.wave = fx.Loader(self.brand.provider,22,valign=Gtk.Align.CENTER,visible=False)
         self.started_work = 0
         self.thinking_info = None
         self.voice = Voice(self)
-        header.append(self.wave)
         header.append(self.status)
         def control(text,fn):
             b = Gtk.Button(label=text,focus_on_click=False)
@@ -864,15 +594,13 @@ class LiveView(Gtk.Box):
         settings.append(motion)
         settings.append(control('Actions   Ctrl ↵',self.actions))
         settings.append(control('Read   Ctrl Shift M',self.read))
-        self.output = Transcript(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR,
-                                   pixels_above_lines=3,pixels_below_lines=3,pixels_inside_wrap=3,
+        self.output = Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                   pixels_above_lines=4,pixels_below_lines=3,pixels_inside_wrap=4,
                                    left_margin=6,right_margin=10,top_margin=10,bottom_margin=10)
         self.output.add_css_class('transcript')
         self.buf = self.output.get_buffer()
-        self.buf.generation = 0
-        self.buf.connect('changed',lambda buf: setattr(buf,'generation',buf.generation+1))
         self.end_mark = self.buf.create_mark('end',self.buf.get_end_iter(),False)
-        self.buf.create_tag('grid',family='monospace',pixels_above_lines=0,pixels_below_lines=0,
+        self.buf.create_tag('grid',family='monospace',pixels_above_lines=1,pixels_below_lines=1,
                             wrap_mode=Gtk.WrapMode.NONE,foreground=self.brand.accent)
         self.buf.create_tag('heading',scale=1.04,weight=700,foreground=self.brand.accent)
         self.buf.create_tag('code',family='monospace',scale=.93,foreground=self.brand.accent)
@@ -895,12 +623,20 @@ class LiveView(Gtk.Box):
         self.follow = True
         self._updating = False
         self._programmatic_scroll = False
-        self._last_scroll_value = 0.0
+        self.scroll_input_until = 0
+        self.dragging_scrollbar = False
         adj = self.scroll.get_vadjustment()
-        self.pin_idle = None
-        self.metrics = (adj.get_upper(),adj.get_page_size())
+        self.pin_tick = None
         adj.connect('value-changed',self.scrolled)
         adj.connect('changed',self.bounds_changed)
+        # A layout change (an attachment, menu, pill or font change) can move
+        # the adjustment just like a scroll. Only user input changes follow mode.
+        drag = Gtk.GestureClick(button=0)
+        drag.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drag.connect('pressed',lambda *_: setattr(self,'dragging_scrollbar',True))
+        for signal in ('released','cancel','stopped'):
+            drag.connect(signal,lambda *_: setattr(self,'dragging_scrollbar',False))
+        self.scroll.get_vscrollbar().add_controller(drag)
         wheel = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
         wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         wheel.connect('scroll',self.wheel)
@@ -909,19 +645,19 @@ class LiveView(Gtk.Box):
         pill.add_css_class('thinking')
         self.pill_loader = fx.Loader(self.brand.provider,30,valign=Gtk.Align.CENTER)
         pill.append(self.pill_loader)
-        self.pill_text = Gtk.Label(xalign=0)
+        self.pill_text = Gtk.Label(xalign=0,margin_end=3)
         self.pill_text.add_css_class('shimmer')
         pill.append(self.pill_text)
-        self.pill_meta = Gtk.Label(xalign=0)
+        self.pill_meta = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END,margin_end=3)
         self.pill_meta.add_css_class('pill-meta')
         pill.append(self.pill_meta)
         self.pill = fx.Slide(pill,vertical=True,duration=.24,shown=False,overshoot=0.9,travel_cap=18)
         pane.append(self.pill)
         self.shimmer_tick = None
         self.pill_words = ''
-        self.menu_label = Gtk.Label(xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
+        self.menu_label = Gtk.Label(xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR,selectable=True)
         self.panel = Gtk.ScrolledWindow(child=self.menu_label,visible=False,min_content_height=44,
-                       propagate_natural_height=True,max_content_height=420,hscrollbar_policy=Gtk.PolicyType.NEVER)
+                       propagate_natural_height=True,max_content_height=160,hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.panel.add_css_class('agent-panel')
         # Unified native card for approvals, pickers and multi-choice/forms.
         self.choice = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6,visible=False)
@@ -939,7 +675,9 @@ class LiveView(Gtk.Box):
         pane.append(self.choice)
         pane.append(self.slash_box)
         pane.append(self.panel)
-        pane.append(self.queue_box)
+        self.queue_scroll = Gtk.ScrolledWindow(child=self.queue_box,propagate_natural_height=True,
+                              max_content_height=128,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        pane.append(self.queue_scroll)
         self.bottom = bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6)
         bottom.add_css_class('draft')
         pane.append(bottom)
@@ -964,16 +702,14 @@ class LiveView(Gtk.Box):
         self.apply_font()
         bottom.append(line)
         self.mic = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,
-                              visible=self.brand.provider in ('claude','codex'),
-                              tooltip_text='Hold to dictate · or hold Space in an empty draft'
-                              if self.brand.provider=='claude' else 'Start Codex voice (/voice)')
+                              tooltip_text='Hold to dictate locally · release to add to your draft')
         self.mic.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'mic.svg')))
         self.mic.add_css_class('flat')
         self.mic.add_css_class('mic')
         press = Gtk.GestureClick(button=1)
         press.connect('pressed',self.voice.button_down)
         press.connect('released',self.voice.button_up)
-        press.connect('cancel',lambda *_: self.voice.release())
+        press.connect('cancel',lambda *_: self.voice.release(cancel=True))
         self.mic.add_controller(press)
         line.append(self.mic)
         self.stop_btn = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,visible=False,
@@ -994,10 +730,16 @@ class LiveView(Gtk.Box):
         self.footer.add_css_class('agent-footer')
         pane.append(self.footer)
         self.last = ''
+        self.rendered_lines = []
+        self.render_states = [(False,False,False)]
+        self.reflow_prefix = ''
+        self.reflow_start = 0
+        self.reflow_key = None
         self.tick = self.timer = None
-        self.changed_at = 0
         self.running = False
-        self.sending = False
+        self.sending = session.sending
+        self.editor.set_editable(not self.sending)
+        self.attachments.set_sensitive(not self.sending)
         self.follow = True
         self.fade = None
         self.fresh = self.buf.create_tag('fresh',foreground='#ababab')
@@ -1007,7 +749,6 @@ class LiveView(Gtk.Box):
         self.running = True
         self.signal = self.session.term.connect('contents-changed',self.changed)
         self.refresh()
-        self.changed_at = 0
         self.indicator()
         self.timer = GLib.timeout_add(140,self.indicator)
         self.focus_input()
@@ -1020,6 +761,7 @@ class LiveView(Gtk.Box):
             self.queue_box.remove(child)
         queue = self.session.queue
         self.queue_box.set_visible(bool(queue))
+        self.queue_scroll.set_visible(bool(queue))
         if not queue:
             return
         paused = self.session.queue_paused
@@ -1036,7 +778,7 @@ class LiveView(Gtk.Box):
             preview.set_tooltip_text(item['text'])
             row.append(preview)
             if paused and idx==0:
-                resume = Gtk.Button(label='Send',focus_on_click=False,tooltip_text='Resume sending queued messages')
+                resume = Gtk.Button(icon_name='media-playback-start-symbolic',focus_on_click=False,tooltip_text='Resume sending queued messages')
                 resume.add_css_class('flat')
                 resume.connect('clicked',lambda *_: self.window.resume_queue(self.session))
                 row.append(resume)
@@ -1051,10 +793,21 @@ class LiveView(Gtk.Box):
         key = (parsed.signature,parsed.selected_index)
         if key==self.slash_key:
             return
+        if self.slash_key and parsed.signature==self.slash_key[0] and parsed.items:
+            self.slash_key = key
+            for idx,b in enumerate(self.slash_listing):
+                if idx==parsed.selected_index:
+                    b.add_css_class('selected')
+                    a = b.get_allocation()
+                    self.slash_scroll.get_vadjustment().clamp_page(a.y,a.y+a.height)
+                else:
+                    b.remove_css_class('selected')
+            return
         self.slash_key = key
         while child := self.slash_box.get_first_child():
             self.slash_box.remove(child)
-        qbar = Gtk.Label(label=f'❯  {parsed.query}',xalign=0,ellipsize=Pango.EllipsizeMode.END)
+        marker = {'claude':'❯','codex':'›'}.get(self.brand.provider,'>')
+        qbar = Gtk.Label(label=f'{marker}  {parsed.query}',xalign=0,ellipsize=Pango.EllipsizeMode.END)
         qbar.add_css_class('slash-query')
         self.slash_box.append(qbar)
         if parsed.items:
@@ -1078,7 +831,9 @@ class LiveView(Gtk.Box):
                 listing.append(b)
             scroll = Gtk.ScrolledWindow(child=listing,propagate_natural_height=True,max_content_height=260,
                                         hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.slash_listing,self.slash_scroll = listing,scroll
             self.slash_box.append(scroll)
+            self.window.reveal_choice(scroll,listing)
         hint = Gtk.Label(label='↑ ↓  choose     Tab  complete     Enter  run     Esc  cancel',xalign=0)
         hint.add_css_class('hint')
         self.slash_box.append(hint)
@@ -1088,12 +843,16 @@ class LiveView(Gtk.Box):
         self.session.direct = mode
         self.bottom.set_visible(not mode)
         menu = approvals.parse(screen) if mode=='choice' else None
-        slash = approvals.parse_slash(screen,cursor,self.session.bg_lines) if mode=='slash' else None
+        if mode=='slash':
+            self.session.capture_colors()
+        slash = approvals.parse_slash(screen,cursor,self.session.live_bg,self.session.live_colors) if mode=='slash' else None
         self.current_menu = menu
         self.current_slash = slash
+        if not slash:
+            self.slash_key = None
         self.choice.set_visible(bool(menu))
         self.slash_box.set_visible(bool(slash))
-        self.panel.set_visible(bool(mode) and not menu and not slash)
+        self.panel.set_visible(False)
         if menu:
             # Keys go to the CLI; its own selection is the source of truth. Rebuild only on change.
             key = (menu.signature,menu.selected.number if menu.selected else None,tuple(o.checked for o in menu.options),menu.tabs)
@@ -1128,12 +887,13 @@ class LiveView(Gtk.Box):
             return slash
         self.slash_key = None
         if mode:
-            # Fallback for unknown interactive CLI screens.
-            lines = [l.rstrip() for l in mask_images(screen,self.session.image_refs).splitlines()]
-            while lines and not lines[-1].strip():
-                lines.pop()
-            self.menu_label.set_text('\n'.join(lines[-24:]).strip('\n'))
-            GLib.idle_add(self.panel_to_bottom)
+            # Show only the editable field here. Unknown CLI screens stay in
+            # the normal transcript so their instructions remain accessible.
+            field = input_field(screen,cursor) if mode=='input' else ''
+            self.menu_label.set_text(mask_images(field,self.session.image_refs))
+            self.panel.set_visible(bool(field))
+            if field:
+                GLib.idle_add(self.panel_to_bottom)
             self.footer.hide()
         else:
             self.follow = was_following
@@ -1149,9 +909,11 @@ class LiveView(Gtk.Box):
 
     def stop(self):
         self.running = False
+        if self.pin_tick is not None:
+            self.remove_tick_callback(self.pin_tick)
+            self.pin_tick = None
         self.attachments.stop()
         self.voice.release()
-        self.voice.stop_poll()
         if self.shimmer_tick is not None:
             self.pill_text.remove_tick_callback(self.shimmer_tick)
             self.shimmer_tick = None
@@ -1183,24 +945,23 @@ class LiveView(Gtk.Box):
         """A crisp, subtle confirmation rim when the user sends a prompt."""
         if not self.running:
             return
+        if not self.session.animate or not fx.animations(self):
+            return
         self.bottom.add_css_class('sent')
         GLib.timeout_add(260,lambda: self.bottom.remove_css_class('sent') or False)
 
     def indicator(self):
         now = GLib.get_monotonic_time()
         state = self.session.state
-        streaming = now-self.changed_at < 650000 and self.changed_at!=0
         working = state=='working'
-        busy = (working or streaming or self.sending) and state not in ('approval','failed')
         animate = self.session.animate and self.get_settings().get_property('gtk-enable-animations')
         self.symbol.set_text(self.brand.mark)
-        self.wave.set_visible(busy and animate)
+        self.pill_loader.set_visible(animate)
         self.started_work = (self.started_work or now) if working else 0
-        if not working:
-            self.thinking_info = None
         voice = self.voice.state
         pill = (working or self.sending or voice) and state not in ('approval','failed')
-        self.pill.set_shown(bool(pill),animate)
+        pill = bool(pill) and not self.session.direct
+        self.pill.set_shown(pill,animate)
         if voice=='listening':
             words,meta = 'Listening','release to transcribe'
         elif voice=='transcribing':
@@ -1209,7 +970,7 @@ class LiveView(Gtk.Box):
             words,meta = 'Sending',''
         else:
             seconds = (now-self.started_work)//1000000 if self.started_work else 0
-            words = 'Thinking'
+            words = self.thinking_info.verb if self.thinking_info and self.thinking_info.verb else 'Thinking'
             parts = []
             if self.thinking_info and self.thinking_info.elapsed:
                 parts.append(self.thinking_info.elapsed)
@@ -1220,6 +981,7 @@ class LiveView(Gtk.Box):
             parts.append('Esc to stop')
             meta = '  ·  '.join(parts)
         self.pill_meta.set_text(meta)
+        self.pill_meta.set_tooltip_text(meta or None)
         if words!=self.pill_words or not animate:
             self.pill_words = words
             self.pill_text.set_text(words)
@@ -1232,70 +994,50 @@ class LiveView(Gtk.Box):
             self.mic.add_css_class('recording')
         else:
             self.mic.remove_css_class('recording')
-        status = {'approval':'Approval requested', 'failed':'Failed',
-                  'waiting':'Waiting for input','completed':'Completed'}.get(state,'Live terminal')
-        if voice:
-            status = 'Listening' if voice=='listening' else 'Transcribing'
-        elif working:
-            seconds = (now-self.started_work)//1000000
-            status = 'Thinking' + (f'  {seconds//60}:{seconds%60:02d}' if seconds else '')
-        elif self.sending:
-            status = 'Sending'
-        elif busy:
-            status = 'Receiving output'
-        elif self.brand==GENERIC:
-            status = 'Read only · No supported agent detected'
-        self.status.set_text(status)
+        # The pill is the only place for live status, tokens and elapsed time.
+        self.status.set_text({'failed':'Failed','waiting':'Waiting for input',
+                              'completed':'Completed'}.get(state,''))
         self.stop_btn.set_visible(working and state!='approval')
         has_draft = bool(self.session.draft.get_char_count() or self.session.dropped)
         self.insert.set_tooltip_text('Queue message  Enter' if working else 'Send  Enter')
         self.insert.set_sensitive(not self.sending and not self.attachments.pending
-                                  and state!='approval' and has_draft)
+                                  and not voice and state!='approval' and has_draft)
         if (self.session.queue and not self.session.queue_paused and not self.sending
                 and not self.session.direct and state not in ('working','approval')):
             self.window.drain_queue(self.session)
         return True
 
     def scrolled(self,adj):
-        val = adj.get_value()
-        page = adj.get_page_size()
-        upper = adj.get_upper()
-        at_bottom = val + page >= upper - 24
-        if self._updating or self._programmatic_scroll or self.pin_idle is not None:
-            self._last_scroll_value = val
+        if self._updating or self._programmatic_scroll:
             return
-        if (upper,page)!=self.metrics:
-            self._last_scroll_value = val
-            return
-        if at_bottom:
-            self.follow = True
-        elif val < self._last_scroll_value - 1:
-            self.follow = False
-        self._last_scroll_value = val
+        if self.dragging_scrollbar or GLib.get_monotonic_time()<self.scroll_input_until:
+            self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
+        elif self.follow and adj.get_value()+adj.get_page_size()<adj.get_upper()-1:
+            self.bounds_changed(adj)
 
     def bounds_changed(self,adj):
-        self.metrics = (adj.get_upper(),adj.get_page_size())
-        if self.follow and not self.pin_idle:
-            self.pin_idle = GLib.idle_add(self.pin_after_layout)
+        if self.running and self.follow and not self.dragging_scrollbar:
+            # GTK can revise the page size again while the pill or a picture
+            # is being allocated. Idle callbacks may starve during animation.
+            self.pin_frames = 3
+            if self.pin_tick is None:
+                self.pin_tick = self.add_tick_callback(self.pin_after_layout)
 
-    def pin_after_layout(self):
-        self.pin_idle = None
-        if self.running and self.follow:
-            adj = self.scroll.get_vadjustment()
-            target = max(0.0,adj.get_upper()-adj.get_page_size())
-            self._programmatic_scroll = True
-            try:
-                adj.set_value(target)
-                self._last_scroll_value = adj.get_value()
-                self.output.scroll_mark_onscreen(self.end_mark)
-            finally:
-                self._programmatic_scroll = False
+    def pin_after_layout(self,*_):
+        if self.running and self.follow and not self.dragging_scrollbar:
+            self.pin_frames -= 1
+            self.output.scroll_mark_onscreen(self.end_mark)
+            self.pin_bottom()
+            if self.pin_frames>0:
+                return True
+        self.pin_tick = None
         return False
 
     def wheel(self,controller,dx,dy):
         if dy < 0:
             self.follow = False
         if controller.get_unit()!=Gdk.ScrollUnit.WHEEL:
+            self.scroll_input_until = GLib.get_monotonic_time()+450000
             return False
         # A physical wheel notch moves one tenth of the grid, as in VTE.
         adj = self.scroll.get_vadjustment()
@@ -1322,14 +1064,20 @@ class LiveView(Gtk.Box):
 
     def refresh(self,*_):
         self.tick = None
-        if self.sending:
+        if self.sending or not self.running:
             return False
         screen,cursor = self.window.visible_text(),self.session.cursor_line()
         mode = self.session.direct
         detected_menu = approvals.parse(screen)
-        if self.session.state=='approval' or agy_prompt.needs_terminal(screen) or detected_menu is not None:
+        if mode=='slash' and approvals.parse_slash(screen,cursor) and not detected_menu:
+            pass
+        elif detected_menu is not None or agy_prompt.needs_terminal(screen):
             mode = 'choice'
-        elif (mode and prompt_is_empty(screen,cursor,self.brand) and not _CHOICE.search(screen[-280:])
+        elif mode=='choice' and prompt_is_empty(screen,cursor,self.brand):
+            mode = None
+        elif self.session.state=='approval' and not prompt_is_empty(screen,cursor,self.brand):
+            mode = 'choice'
+        elif (mode and prompt_is_empty(screen,cursor,self.brand)
               and not (mode=='input' and GLib.get_monotonic_time()-getattr(self.session,'input_since',0)<1500000)):
             mode = None
         if mode or self.session.direct:
@@ -1338,34 +1086,58 @@ class LiveView(Gtk.Box):
                 if isinstance(widget,approvals.SlashMenu):
                     # Keep conversation visible above the slash command palette.
                     screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
-                else:
-                    return False
+                elif mode=='input':
+                    field = input_field(screen,cursor)
+                    if field:
+                        rows = screen.rstrip().splitlines()
+                        start = next((i for i in reversed(range(len(rows))) if _PROMPT.fullmatch(rows[i].strip())),len(rows))
+                        screen,cursor = '\n'.join(rows[:start]),None
             elif isinstance(widget,approvals.Menu):
                 # The card shows the approval/choice. Keep the conversation above it, without a duplicate.
                 screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
         text,footer,thinking = parse_screen(screen,cursor)
-        if thinking:
-            self.thinking_info = thinking
+        self.thinking_info = thinking
         if footer!=getattr(self,'last_footer',None) or text!=getattr(self,'last_screen',None):
             # Serializing colors is costly. Only do it when the screen text changed.
             self.session.capture_colors()
             self.last_footer,self.last_screen = footer,text
         colors = self.session.colors
         self.footer.set_markup('   ·   '.join(
-            f'<span foreground="{colors[line_key(part)]}">{GLib.markup_escape_text(part)}</span>'
-            if line_key(part) in colors else GLib.markup_escape_text(part)
+            f'<span foreground="{color}">{GLib.markup_escape_text(part)}</span>'
+            if (color:=status_color(part,colors)) else GLib.markup_escape_text(part)
             for part in footer.split('   ·   ')) if footer else '')
-        self.session.last_footer_text = footer
+        if not mode:
+            self.session.last_footer_text = footer
         self.footer.set_tooltip_text(footer or None)
-        self.footer.set_visible(bool(footer))
+        self.footer.set_visible(bool(footer) and not mode)
         text = mask_images(text,self.session.image_refs)
         cols = self.session.term.get_column_count()
         if self.brand!=GENERIC:
-            text = self.session.scrollback.update(text,cols)
-            text = reflow_prose(text,cols,self.brand.provider,self.session.colors,self.session.bg_lines)
+            history = self.session.scrollback
+            if not mode:
+                history.capture(text,cols)
+            # Only reflow the live tail. A frozen prefix ends at a paragraph
+            # boundary outside fenced code and survives subsequent repaints.
+            key = (cols,history.discarded)
+            if self.reflow_key!=key:
+                self.reflow_start,self.reflow_prefix,self.reflow_key = 0,'',key
+            def flow(value):
+                return reflow_prose(value,cols,self.brand.provider,self.session.colors,self.session.bg_lines)
+            if len(history.history)-self.reflow_start>320:
+                fence = False
+                boundary = self.reflow_start
+                for i in range(self.reflow_start,len(history.history)-64):
+                    line = history.history[i]
+                    if line.lstrip().startswith(('~~~','```')):
+                        fence = not fence
+                    if not fence and not line.strip():
+                        boundary = i+1
+                if boundary>self.reflow_start:
+                    self.reflow_prefix += flow('\n'.join(history.history[self.reflow_start:boundary]))+'\n'
+                    self.reflow_start = boundary
+            text = self.reflow_prefix+flow('\n'.join(history.history[self.reflow_start:]+text.splitlines()))
         if text==self.last:
             return False
-        self.changed_at = GLib.get_monotonic_time()
         self.indicator()
         adj = self.scroll.get_vadjustment()
         follow = self.follow
@@ -1374,26 +1146,27 @@ class LiveView(Gtk.Box):
         append = self.last and text.startswith(self.last)
         # Repaint just the changed lines. VTE may rewrite a line instead of appending.
         lines = text.split('\n')
-        old = self.last.split('\n')
-        user_flags = self._classify_user_lines(lines)
+        old = self.rendered_lines
         common = 0
         for a,b in zip(old,lines):
             if a!=b:
                 break
             common += 1
-        common = min(common,len(old)-1,len(lines)-1)
-        # If the boundary sits inside a user block, back up one line so user_last/user_first tags update cleanly.
-        while common > 0 and user_flags[common]:
+        common = max(0,common-1)
+        while common and self.render_states[common][2]:
             common -= 1
+        code,diff,_ = self.render_states[common]
+        del self.render_states[common+1:]
+        tail = lines[common:]
+        user_flags = self._classify_user_lines(tail,code)
+        self.rendered_lines = lines
         self._updating = True
         try:
             _,start = self.buf.get_iter_at_line(common)
             self.buf.delete(start,self.buf.get_end_iter())
             self.images = [(a,w) for a,w in self.images if not a.get_deleted()]
-            code = False
-            diff = False
-            for n,line in enumerate(lines):
-                fence = line.lstrip().startswith(('```','~~~'))
+            for n,line in enumerate(tail):
+                fence = not user_flags[n] and line.lstrip().startswith(('```','~~~'))
                 if fence:
                     code = not code
                     diff = code and line.strip()[3:].strip().lower() in ('diff','patch')
@@ -1402,19 +1175,17 @@ class LiveView(Gtk.Box):
                         diff = True
                     elif diff and not line.startswith(('+','-',' ','@@','index ','\\')):
                         diff = False
-                if n<common:
-                    continue
-                if n>common:
+                self.render_states.append((code,diff,user_flags[n]))
+                if n:
                     self.buf.insert(self.buf.get_end_iter(),'\n')
                 if user_flags[n]:
                     first = n==0 or not user_flags[n-1]
-                    last = n==len(lines)-1 or not user_flags[n+1]
+                    last = n==len(tail)-1 or not user_flags[n+1]
                     self._write_user_line(line,first,last)
                 elif diff and not fence and line.startswith(('+','-','@@')):
                     self.write(line,{'-':'removed','+':'added','@':'hunk'}[line[0]])
                 else:
                     self.format_line(line,code,fence)
-            self.buf.move_mark(self.end_mark,self.buf.get_end_iter())
         finally:
             self._updating = False
         self.last = text
@@ -1434,27 +1205,27 @@ class LiveView(Gtk.Box):
                     self._programmatic_scroll = True
                     try:
                         a.set_value(min(position,max(0.0,a.get_upper()-a.get_page_size())))
-                        self._last_scroll_value = a.get_value()
                     finally:
                         self._programmatic_scroll = False
                 return False
             self._programmatic_scroll = True
             try:
                 adj.set_value(min(position,max(0.0,adj.get_upper()-adj.get_page_size())))
-                self._last_scroll_value = adj.get_value()
             finally:
                 self._programmatic_scroll = False
             GLib.idle_add(restore)
         return False
 
-    def _classify_user_lines(self,lines):
+    def _classify_user_lines(self,lines,code=False):
         """Identify full single-line and multiline user prompt blocks."""
         flags = [False]*len(lines)
-        code = False
         in_user = False
         bg_lines = self.session.bg_lines
         sent_lines = self.session.sent_lines
         for i,line in enumerate(lines):
+            if in_user and line.strip() and (line.strip() in sent_lines or line_key(line) in bg_lines):
+                flags[i] = True
+                continue
             if line.lstrip().startswith(('```','~~~')):
                 code = not code
                 in_user = False
@@ -1473,8 +1244,11 @@ class LiveView(Gtk.Box):
             if in_user:
                 if not s:
                     # Keep blank line inside a multiline user message only if the next line also belongs to it.
-                    if i+1<len(lines):
-                        nxt = lines[i+1]
+                    j = i+1
+                    while j<len(lines) and not lines[j].strip():
+                        j += 1
+                    if j<len(lines):
+                        nxt = lines[j]
                         ns = nxt.strip()
                         if ns and ((bg_lines and line_key(nxt) in bg_lines) or ns in sent_lines):
                             flags[i] = True
@@ -1497,7 +1271,7 @@ class LiveView(Gtk.Box):
             tags.append('user_first')
         if last:
             tags.append('user_last')
-        text = line.strip() if first else ('  ' + line.strip() if line.strip() else '')
+        text = line.strip() if first else (line if line.startswith(('  ','\t')) else '  '+line.lstrip())
         self.buf.insert_with_tags_by_name(self.buf.get_end_iter(),text,*tags)
 
     def brighten(self,_,clock):
@@ -1517,7 +1291,7 @@ class LiveView(Gtk.Box):
             self.buf.insert(self.buf.get_end_iter(),text)
 
     def format_line(self,line,code,fence):
-        color = None if code or fence or _PROMPT.match(line.strip()) else self.session.colors.get(line_key(line))
+        color = None if code or fence or _PROMPT.match(line.strip()) else status_color(line,self.session.colors)
         start = self.buf.get_char_count()
         self.format_plain(line,code,fence)
         if color:
@@ -1595,7 +1369,9 @@ class LiveView(Gtk.Box):
             self.pending[path] = [widget]
             def decode():
                 try:
-                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path),580,260,True)
+                    info,width,height = GdkPixbuf.Pixbuf.get_file_info(str(path))
+                    pix = (GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path),min(width,580),min(height,260),True)
+                           if info and width*height<=40_000_000 else None)
                 except GLib.Error:
                     pix = None
                 GLib.idle_add(self.loaded,path,pix)
@@ -1615,19 +1391,21 @@ class LiveView(Gtk.Box):
                 GLib.idle_add(self.to_bottom)
         return False
 
+    def pin_bottom(self):
+        adj = self.scroll.get_vadjustment()
+        self._programmatic_scroll = True
+        try:
+            adj.set_value(max(0.0,adj.get_upper()-adj.get_page_size()))
+        finally:
+            self._programmatic_scroll = False
+
     def to_bottom(self):
         if self.running and self.follow:
-            adj = self.scroll.get_vadjustment()
-            self.metrics = (adj.get_upper(),adj.get_page_size())
-            self._programmatic_scroll = True
-            try:
-                adj.set_value(max(0.0,adj.get_upper()-adj.get_page_size()))
-                self._last_scroll_value = adj.get_value()
-                self.output.scroll_mark_onscreen(self.end_mark)
-            finally:
-                self._programmatic_scroll = False
-            if not self.pin_idle:
-                self.pin_idle = GLib.idle_add(self.pin_after_layout)
+            # A TextView lays out long transcripts lazily. Targeting the end
+            # mark validates the last paragraph before the final frame pin.
+            self.output.scroll_to_mark(self.end_mark,0.0,True,0.0,1.0)
+            self.pin_bottom()
+            self.bounds_changed(self.scroll.get_vadjustment())
         return False
 
     def attach(self,widget,pix):
@@ -1646,7 +1424,7 @@ class LiveView(Gtk.Box):
 
     def apply_font(self):
         family = ('sans-serif','monospace','serif')[self.session.read_family]
-        self.editor_scroll.set_min_content_height(max(42,self.session.read_size*2+18))
+        self.editor_scroll.set_min_content_height(max(44,self.session.read_size*2+18))
         self.size_label.set_text(f'{self.session.read_size} px')
         self.font.load_from_string(f'textview {{font-family: {family}; font-size: {self.session.read_size}px;}}')
 

@@ -29,7 +29,7 @@ from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.14.0'
+VERSION = '0.14.1'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -114,12 +114,19 @@ class Session:
         self.scrollback = interface.Scrollback()
         self.colors = {}
         self.bg_lines = set()
+        self.live_bg = set()
+        self.live_colors = {}
         self.sent_lines = set()
         self.prompt_history = []
         self.history_idx = None
         self.history_saved = ''
         self.queue = []
         self.queue_paused = False
+        self.sending = False
+        self.queue_after = 0
+        self.navigating = False
+        self.confirmed = None
+        self.approval_key = None
         self.last_stop_at = 0
         self.last_footer_text = ''
         self.thread = None
@@ -145,6 +152,17 @@ class Session:
         click.connect('released', self.link)
         t.add_controller(click)
         self.spawn()
+
+    def agent_active(self):
+        if not self.pid or not self.brand or self not in self.window.sessions:
+            return False
+        try:
+            return foreground(self.pid)[1] == self.brand.name
+        except (OSError,ValueError,IndexError):
+            return False
+
+    def screen(self):
+        return self.term.get_text_format(Vte.Format.TEXT) or ''
 
     def cursor_line(self):
         t = self.term
@@ -188,6 +206,8 @@ class Session:
             return
         fgs, bgs = interface.line_styles(html)
         self.colors.update(fgs)
+        self.live_bg = bgs
+        self.live_colors = fgs
         self.bg_lines.update(bgs)
         while len(self.colors)>3000:
             self.colors.pop(next(iter(self.colors)))
@@ -315,7 +335,15 @@ class Session:
         except OSError:
             pass
         if self.name!=old[0]:
+            self.thread = None
+            self.last_footer_text = ''
+            self.colors.clear()
+            self.bg_lines.clear()
+            self.sent_lines.clear()
+            self.confirmed = None
             self.direct = None
+            if self.queue:
+                self.queue_paused = True
             self.scrollback = interface.Scrollback()
             if agent:
                 picker = chats.resume_picker(self.pid)
@@ -325,12 +353,18 @@ class Session:
             else:
                 self.resume_seen = None
         self.state = self.explicit or state
+        menu = approvals.parse(self.screen()) if self.state=='approval' else None
+        key = (menu.signature,menu.selected.number) if menu and menu.selected else None
+        menu_changed = key!=self.approval_key
+        self.approval_key = key
+        if self.confirmed and not menu and not approvals.parse(self.screen()):
+            self.confirmed = None
         if old[1]=='working' and self.state!='working' and self.settle is None:
             self.settle = GLib.timeout_add(1200,self.finished)
         elif self.state=='working' and self.settle is not None:
             GLib.source_remove(self.settle)
             self.settle = None
-        return old != (self.name, self.state)
+        return menu_changed or old != (self.name, self.state)
 
     def row(self, subtitle=False):
         row = box(spacing=9)
@@ -464,7 +498,7 @@ class Project(Gtk.ApplicationWindow):
                         vscrollbar_policy=Gtk.PolicyType.NEVER, hscrollbar_policy=Gtk.PolicyType.EXTERNAL)
         strip.append(self.scroll)
         self.strip = strip
-        self.strip_slide = fx.Slide(strip,vertical=True,duration=.24,shown=False,sign=-1,travel_cap=14)
+        self.strip_slide = fx.Slide(strip,vertical=True,duration=.26,shown=False,sign=-1,travel_cap=24)
         click = Gtk.GestureClick(button=1)
         click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         click.connect('pressed',self.strip_clicked)
@@ -546,6 +580,8 @@ class Project(Gtk.ApplicationWindow):
             self.new()
 
     def focus_changed(self,*_):
+        if not self.is_active() and self.composer and self.composer.voice.holding:
+            self.composer.voice.release()
         if self.is_active():
             self.app.clear_ids()
             if self.active and self.active.unread:
@@ -558,7 +594,7 @@ class Project(Gtk.ApplicationWindow):
     def released(self,controller,key,*_):
         if key in (Gdk.KEY_Alt_L,Gdk.KEY_Alt_R):
             self.app.clear_ids()
-        if key==Gdk.KEY_space and self.composer and self.composer.voice.holding:
+        if key==Gdk.KEY_space and self.composer and self.composer.voice.holding and self.composer.voice.keyboard:
             self.composer.voice.release()
 
     def key(self, controller, key, code, mods):
@@ -586,6 +622,17 @@ class Project(Gtk.ApplicationWindow):
                 self.switch()
                 return True
             if self.active.direct:
+                if not self.active.agent_active():
+                    self.active.direct = None
+                    self.app.poll()
+                    return True
+                if ctrl and shift and k and k.lower() in KEYS and k.lower() not in ('c','v','m'):
+                    getattr(self,KEYS[k.lower()][1])()
+                    return True
+                if self.active.navigating:
+                    if key==Gdk.KEY_Escape:
+                        self.active.navigating = False
+                    return True
                 if self.active.direct=='choice' and self.composer.current_menu:
                     menu = self.composer.current_menu
                     sel = menu.selected
@@ -603,7 +650,10 @@ class Project(Gtk.ApplicationWindow):
                             self.active.term.feed_child(approvals.RIGHT)
                             return True
                         if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter):
-                            self.active.term.feed_child(approvals.ENTER)
+                            # After an arrow the CLI may be a frame ahead of the card.
+                            current = approvals.parse(self.active.screen())
+                            if current and current.signature==menu.signature:
+                                self.answer(self.active,current.selected.number,menu.signature)
                             return True
                         if key==Gdk.KEY_Escape:
                             self.active.term.feed_child(approvals.ESC)
@@ -636,7 +686,8 @@ class Project(Gtk.ApplicationWindow):
                 return False
             if (not ctrl and k=='space' and self.composer.editor.has_focus() and
                     (self.composer.voice.holding or not self.active.draft.get_char_count()
-                     and not self.active.dropped and self.composer.voice.available())):
+                     and not self.active.dropped and self.composer.brand.provider=='claude'
+                     and interface.claude_voice() and self.composer.voice.available())):
                 # Hold Space on an empty draft to dictate, as in the native CLI.
                 if self.composer.voice.hold(from_key=True):
                     return True
@@ -654,7 +705,9 @@ class Project(Gtk.ApplicationWindow):
             if self.composer.appearance.get_active():
                 return False
             if key==Gdk.KEY_Escape:
-                if self.active.state=='working':
+                if self.composer.voice.holding:
+                    self.composer.voice.release(cancel=True)
+                elif self.active.state=='working':
                     self.stop_live()
                 else:
                     self.composer.editor.grab_focus()
@@ -817,13 +870,13 @@ class Project(Gtk.ApplicationWindow):
                 titles = {c.key:c.title for c in items}
             except (OSError,ValueError,archive.sqlite3.Error):
                 titles = {}
-            found = {s:titles.get(key or chats.live_key(pid)) for s,pid,key in targets}
+            found = {s:(pid,titles.get(key or chats.live_key(pid))) for s,pid,key in targets}
             GLib.idle_add(done,found)
         def done(found):
             self.titles_loading = False
             changed = False
-            for s,title in found.items():
-                if title and title!=s.thread:
+            for s,(pid,title) in found.items():
+                if s in self.sessions and s.pid==pid and s.brand and title and title!=s.thread:
                     s.thread,changed = title,True
             if changed:
                 self.app.refresh()
@@ -921,10 +974,11 @@ class Project(Gtk.ApplicationWindow):
             q.set_ellipsize(Pango.EllipsizeMode.NONE)
         card.append(q)
         if menu.context and not compact:
-            detail = Gtk.Label(label='\n'.join(menu.context.splitlines()[-6:]),xalign=0,
-                               ellipsize=Pango.EllipsizeMode.END,max_width_chars=90)
+            detail = Gtk.Label(label=menu.context,xalign=0,wrap=True,selectable=True,
+                               wrap_mode=Pango.WrapMode.WORD_CHAR,max_width_chars=90)
             detail.add_css_class('approval-context')
-            card.append(detail)
+            card.append(Gtk.ScrolledWindow(child=detail,propagate_natural_height=True,
+                max_content_height=108,hscrollbar_policy=Gtk.PolicyType.NEVER))
         def choice(o):
             b = Gtk.Button(tooltip_text=f'{o.number}. {o.label}',focus_on_click=False)
             b.add_css_class('choice')
@@ -960,71 +1014,111 @@ class Project(Gtk.ApplicationWindow):
             choices = box(True,spacing=4)
         for o in menu.options:
             choices.append(choice(o))
-        card.append(choices)
+        if compact or len(menu.options)<=4:
+            card.append(choices)
+        else:
+            scroll = Gtk.ScrolledWindow(child=choices,propagate_natural_height=True,
+                                max_content_height=224,hscrollbar_policy=Gtk.PolicyType.NEVER)
+            card.append(scroll)
+            self.reveal_choice(scroll,choices)
         if menu.multi and not compact:
-            submit = button('Confirm selection   Enter',lambda: s.term.feed_child(approvals.ENTER),style='choice')
+            submit = button('Confirm selection   Enter',lambda: self.answer(s,menu.selected.number,menu.signature),style='choice')
             submit.add_css_class('approve')
             card.append(submit)
         return card
 
-    def answer(self,s,number,signature,toggle=False):
-        # Re-read the screen, step the selection, confirm it, and only then send Enter or Space.
-        def current():
-            if s not in s.window.sessions or not s.pid:
-                return None
-            return approvals.parse(s.term.get_text_format(Vte.Format.TEXT) or '')
-        menu = current()
-        if not menu or menu.signature!=signature or (menu.kind=='approval' and s.state!='approval' and s.direct!='choice'):
-            self.notice('That prompt changed. Check it again.')
-            self.app.refresh()
-            return
-        keys = approvals.steps(menu,number)
-        def step():
-            if keys:
-                s.term.feed_child(keys.pop(0))
-                return True
-            menu = current()
-            if menu and menu.signature==signature and menu.selected and menu.selected.number==number:
-                s.term.feed_child(approvals.SPACE if toggle else approvals.ENTER)
-                choice = next(o for o in menu.options if o.number==number)
-                if not toggle:
-                    self.notice(f'{s.window.name} · {s.title}: {choice.short}')
-                GLib.timeout_add(240,lambda: self.app.poll() and False)
-            else:
-                self.notice('Could not confirm the selection. Open the tab to answer.')
+    @staticmethod
+    def reveal_choice(scroll,listing):
+        def reveal(*_):
+            if scroll.get_mapped():
+                row = next((b for b in listing if b.has_css_class('selected')),None)
+                if row:
+                    a = row.get_allocation()
+                    scroll.get_vadjustment().clamp_page(a.y,a.y+a.height)
             return False
-        GLib.timeout_add(55,step)
+        scroll.connect('map',lambda *_: GLib.idle_add(reveal))
+        scroll.get_vadjustment().connect('changed',reveal)
+
+    def answer(self,s,number,signature,toggle=False):
+        self.navigate_menu(s,number,signature,False,toggle)
 
     def choose_slash(self,s,target_index,signature):
-        """Click-to-select a slash command in the native slash palette."""
-        if s not in s.window.sessions or not s.pid or s.direct!='slash':
+        self.navigate_menu(s,target_index,signature,True,False)
+
+    def navigate_menu(self,s,target,signature,slash,toggle):
+        # One outstanding arrow per PTY. Never guess how quickly a CLI repaints,
+        # or send Enter to a different command that happens to have the same label.
+        if s.navigating:
             return
-        parsed = approvals.parse_slash(s.term.get_text_format(Vte.Format.TEXT) or '',s.cursor_line(),s.bg_lines)
-        if not parsed or parsed.signature!=signature or target_index>=len(parsed.items):
-            return
-        delta = target_index - parsed.selected_index
-        keys = [approvals.DOWN if delta>0 else approvals.UP]*abs(delta)
-        def step():
-            if keys:
-                s.term.feed_child(keys.pop(0))
-                return True
-            s.term.feed_child(approvals.ENTER)
+        pid = s.pid
+        token = s.navigating = object()
+        deadline = GLib.get_monotonic_time()+2_000_000
+        previous = None
+        def stop(message=None):
+            s.navigating = False
+            if message:
+                self.notice(message)
             return False
-        GLib.timeout_add(45,step)
+        def step():
+            nonlocal previous
+            if s.navigating is not token:
+                return False
+            if (s.pid!=pid or not s.agent_active() or GLib.get_monotonic_time()>deadline
+                    or slash and s.direct!='slash'):
+                return stop('Could not verify the highlighted option.')
+            if slash:
+                s.capture_colors()
+                menu = approvals.parse_slash(s.screen(),s.cursor_line(),s.live_bg,s.live_colors)
+            else:
+                menu = approvals.parse(s.screen())
+            if not menu or menu.signature!=signature:
+                return stop('That prompt changed. Check it again.')
+            if slash:
+                selected = menu.selected_index
+                if selected is None or not 0<=target<len(menu.items):
+                    return stop('Use the arrow keys and Enter to choose in this CLI.')
+            else:
+                if not menu.selected or not any(o.number==target for o in menu.options):
+                    return stop()
+                selected = menu.selected.number
+                if s.confirmed==signature:
+                    return stop()
+            if selected==previous:
+                return True
+            if selected!=target:
+                previous = selected
+                s.term.feed_child(approvals.DOWN if target>selected else approvals.UP)
+                return True
+            if not slash and menu.kind=='approval':
+                s.confirmed = signature
+                def unlock():
+                    if s.confirmed==signature:
+                        s.confirmed = None
+                    return False
+                GLib.timeout_add(1200,unlock)
+            s.term.feed_child(approvals.SPACE if toggle else approvals.ENTER)
+            GLib.timeout_add(180,lambda: self.app.poll() and False)
+            return stop()
+        if step():
+            GLib.timeout_add(32,step)
 
     def liquify(self,holder,s):
         working = s.state=='working'
         holder.liquid.set_active(working,s.brand.provider if s.brand else 'terminal')
-        for provider in ('claude','codex','agy','terminal'):
-            holder.remove_css_class('working-'+provider)
-        if working:
-            holder.add_css_class('working-'+(s.brand.provider if s.brand else 'terminal'))
+        target = 'working-'+(s.brand.provider if s.brand else 'terminal') if working else None
+        previous = getattr(holder,'working_class',None)
+        if previous!=target:
+            if previous:
+                holder.remove_css_class(previous)
+            if target:
+                holder.add_css_class(target)
+            holder.working_class = target
 
     def refresh(self):
         if self.update_results:
             self.update_results()
         tabs = []
-        for s in self.sessions if self.strip_slide.shown else ():
+        for s in self.sessions:
             tab = self.cached(('tab',s),lambda s=s:self.tab(s))
             tab.target.set_child(s.row())
             self.liquify(tab,s)
@@ -1272,13 +1366,17 @@ class Project(Gtk.ApplicationWindow):
 
     def resume_picker(self,s,provider,group):
         # A bare resume flag opens the CLI's own picker. Offer Relay's, filtered.
-        if s in self.sessions and not self.dialog:
+        if s in self.sessions and not self.dialog and chats.resume_picker(s.pid)==(provider,group):
             if self.active is not s:
                 self.select(s)
             self.history(provider,(s,group))
         return False
 
     def replace_picker(self,s,group,argv,chat,title):
+        # A modal can outlive the process. Never signal another foreground job.
+        if not s.pid or s.argv or chats.resume_picker(s.pid)!=(chat.provider,group):
+            self.notice('That resume picker has closed.')
+            return
         # Leave the native picker, then resume in the same shell.
         try:
             os.killpg(group,signal.SIGINT)
@@ -1291,16 +1389,16 @@ class Project(Gtk.ApplicationWindow):
             if s not in self.sessions or not s.pid:
                 return False
             try:
-                agent = foreground(s.pid)[1]
+                shell,agent = foreground(s.pid)
             except (OSError,ValueError,IndexError):
-                agent = None
-            if agent is None:
+                shell,agent = '',None
+            if agent is None and shell in ('bash','sh','zsh','fish','dash','nu','ksh'):
                 s.chat,s.alias = chat,title
                 s.term.feed_child((shlex.join(argv)+'\r').encode())
                 self.app.refresh()
                 return False
             now = GLib.get_monotonic_time()
-            if not escalated and now>deadline-2_000_000:
+            if not escalated and now>deadline-2_000_000 and chats.resume_picker(s.pid)==(chat.provider,group):
                 escalated = True
                 try:
                     os.killpg(group,signal.SIGTERM)
@@ -1576,7 +1674,8 @@ class Project(Gtk.ApplicationWindow):
 
     def sidebar(self):
         opening = not self.side_slide.shown
-        self.shift.begin(self.overlay,.26)
+        progress = max(0,min(1,self.side_slide.eased()))
+        self.shift.begin(self.overlay,max(.04,.26*abs(float(opening)-progress)))
         self.side_slide.set_shown(opening)
         self.strip_slide.set_shown(not opening)
         self.refresh()
@@ -2017,7 +2116,7 @@ class Project(Gtk.ApplicationWindow):
 
     def stop_live(self):
         s = self.active
-        if not s or not s.pid:
+        if not s or not s.agent_active() or s.state!='working' or approvals.parse(s.screen()):
             return
         now = GLib.get_monotonic_time()
         second = (now - s.last_stop_at) < 2_500_000 and s.state=='working'
@@ -2036,11 +2135,6 @@ class Project(Gtk.ApplicationWindow):
         s.queue.remove(item)
         if not s.queue:
             s.queue_paused = False
-        for path in item.get('temps',()):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
         if self.composer and self.composer.session is s:
             self.composer.render_queue()
         self.notice('Queued message cancelled.')
@@ -2052,23 +2146,25 @@ class Project(Gtk.ApplicationWindow):
         self.drain_queue(s)
 
     def drain_queue(self,s):
-        view = self.composer
-        if not view or view.session is not s or view.sending or not s.queue or s.queue_paused:
+        if not s.queue or s.queue_paused or s.sending or s.direct or s.settle is not None:
             return
-        if s.direct or s.state in ('working','approval') or not s.pid:
+        if s.state in ('working','approval','failed','waiting') or GLib.get_monotonic_time()<s.queue_after:
             return
-        screen = self.visible_text()
-        if infer(screen) in ('working','approval'):
+        view = self.composer if self.active is s else None
+        if view and (view.voice.state or view.session is not s):
             return
-        if not interface.prompt_is_empty(screen,s.cursor_line(),s.brand):
+        screen = s.screen()
+        if approvals.parse(screen) or not interface.prompt_is_empty(screen,s.cursor_line(),s.brand):
             return
-        item = s.queue.pop(0)
-        view.render_queue()
+        item = s.queue[0]
         self._submit_payload(view,s,item['text'],item['payload'],item['refs'],from_queue=item)
 
     def _record_sent(self,s,raw_text):
         clean_raw = raw_text.strip()
         if clean_raw:
+            if not s.thread and not s.alias and not clean_raw.startswith('/'):
+                s.thread = clean_raw.splitlines()[0][:72]
+                self.app.refresh()
             if not s.prompt_history or s.prompt_history[-1]!=clean_raw:
                 s.prompt_history.append(clean_raw)
                 if len(s.prompt_history)>200:
@@ -2086,7 +2182,7 @@ class Project(Gtk.ApplicationWindow):
         # Submit single-line or multiline prompts once the CLI echoes them, or queue while working.
         view = self.composer
         session = self.active
-        if not view or view.sending:
+        if not view or session is not view.session or view.sending or session.sending or session.direct:
             return
         if view.attachments.pending:
             self.notice('Preparing the attachment…')
@@ -2104,17 +2200,16 @@ class Project(Gtk.ApplicationWindow):
             return
         session.update()
         screen = self.visible_text()
+        if not session.agent_active() or session.brand!=view.brand:
+            self.notice('Agent changed. Your draft is saved.')
+            return
         working = session.state=='working' or infer(screen)=='working'
-        if working:
+        if working or session.queue:
             # Queue message while the agent is busy so the user can keep writing or cancel it.
             refs = list(session.dropped)
-            temps = [p for p in session.dropped.values() if p]
-            # Detach temp files from draft without deleting them on disk until sent or cancelled.
-            session.dropped.clear()
-            for child in list(view.attachments):
-                view.attachments.remove(child)
-            view.attachments.previews.clear()
-            view.attachments.hide()
+            # Dropped paths belong to the user. Clipboard files are owned by the
+            # runtime directory. Cancelling a message never unlinks either.
+            view.attachments.clear()
             buf.set_text('')
             first = next((l.strip() for l in raw_text.splitlines() if l.strip()),'')
             if len(raw_text.splitlines())>1:
@@ -2126,100 +2221,99 @@ class Project(Gtk.ApplicationWindow):
                 'text': raw_text,
                 'payload': value,
                 'refs': refs,
-                'temps': temps,
                 'preview': first or '(attachment)',
             })
-            session.queue_paused = False
-            self._record_sent(session,raw_text)
             view.render_queue()
             view.editor.grab_focus()
-            self.notice('Queued · will send when the agent finishes.')
+            self.notice('Queue paused.' if session.queue_paused else 'Queued · will send when the agent finishes.')
             return
         refs = list(session.dropped)
         self._submit_payload(view,session,raw_text,value,refs)
 
     def _submit_payload(self,view,session,raw_text,value,refs,from_queue=None):
+        # Delivery belongs to a PTY, not to the short-lived widget for its tab.
+        pid,brand = session.pid,session.brand
+        def current():
+            v = self.composer
+            return v if v and v.session is session else None
+
         def ready():
-            if self.composer!=view or self.active!=session or not session.pid:
+            if (session.pid!=pid or session.brand!=brand or session.direct
+                    or not session.agent_active() or session.state in ('working','approval')):
                 return False
             adj = session.term.get_vadjustment()
-            if adj.get_value()+adj.get_page_size() < adj.get_upper()-.5:
-                return False
-            if session.state in ('working','approval') or infer(self.visible_text()) in ('working','approval'):
-                return False
-            try:
-                return foreground(session.pid)[1]==view.brand.name
-            except (OSError,IndexError,ValueError):
-                return False
-        screen = self.visible_text()
-        if not ready():
-            if from_queue is not None:
-                session.queue.insert(0,from_queue)
-                view.render_queue()
-            else:
-                self.notice('Waiting for the agent to accept input. Your draft is saved.')
-            return
-        cursor = session.cursor_line()
-        if not interface.prompt_is_empty(screen,cursor,session.brand):
-            if interface.echoed(screen,cursor,value):
+            screen = session.screen()
+            return (adj.get_value()+adj.get_page_size() >= adj.get_upper()-.5
+                    and not approvals.parse(screen) and infer(screen) not in ('working','approval'))
+
+        def finish(sent):
+            session.sending = False
+            if sent:
                 session.term.feed_child(b'\r')
+                session.queue_after = GLib.get_monotonic_time()+1500000
+                session.image_refs = (session.image_refs+refs)[-50:]
                 self._record_sent(session,raw_text)
                 if from_queue is None:
-                    view.attachments.clear()
+                    if current():
+                        current().attachments.clear()
+                    else:
+                        session.dropped.clear()
                     session.draft.set_text('')
-                view.follow = True
-                view.to_bottom()
-                view.pulse_sent()
-                return
-            if from_queue is not None:
+            elif from_queue is not None:
                 session.queue.insert(0,from_queue)
                 session.queue_paused = True
-                view.render_queue()
-                self.notice('Queue paused: existing agent input is active.')
-                return
-            view.show_panel('input',screen,cursor)
-            self.notice('Existing agent input is active. Your draft is saved.')
+            v = current()
+            if v:
+                v.sending = False
+                v.attachments.set_sensitive(True)
+                v.editor.set_editable(True)
+                v.render_queue()
+                if sent and from_queue is None:
+                    v.follow = True
+                    v.to_bottom()
+                    v.editor.grab_focus()
+                    v.pulse_sent()
+                if not sent:
+                    v.show_panel('input',session.screen(),session.cursor_line())
+                    self.notice('Check the agent input before pressing Enter.')
+                v.changed()
+            return False
+
+        if session.sending or not ready():
+            if from_queue is None:
+                self.notice('Waiting for the agent to accept input. Your draft is saved.')
             return
-        view.sending = True
-        view.attachments.set_sensitive(False)
-        view.editor.set_editable(False)
+        screen,cursor = session.screen(),session.cursor_line()
+        if not interface.prompt_is_empty(screen,cursor,brand):
+            if from_queue is None:
+                if interface.echoed(screen,cursor,value,allow_chip=False):
+                    finish(True)
+                else:
+                    view.show_panel('input',screen,cursor)
+                    self.notice('Existing agent input is active. Your draft is saved.')
+            return
+        session.sending = True
+        if from_queue is not None:
+            session.queue.pop(0)
+        if view:
+            view.render_queue()
+            view.sending = True
+            view.attachments.set_sensitive(False)
+            view.editor.set_editable(False)
         session.term.paste_text(value)
         deadline = GLib.get_monotonic_time()+(1800000 if '\n' in value else 1200000)
         def confirm():
-            if self.composer!=view:
-                return False
             if ready():
-                if interface.echoed(self.visible_text(),session.cursor_line(),value):
-                    session.term.feed_child(b'\r')
-                    session.image_refs = (session.image_refs+refs)[-50:]
-                    self._record_sent(session,raw_text)
-                    if from_queue is None:
-                        view.attachments.clear()
-                        session.draft.set_text('')
-                    view.attachments.set_sensitive(True)
-                    view.sending = False
-                    view.editor.set_editable(True)
-                    view.editor.grab_focus()
-                    view.follow = True
-                    view.to_bottom()
-                    view.pulse_sent()
-                    view.changed()
-                    return False
+                if interface.echoed(session.screen(),session.cursor_line(),value):
+                    return finish(True)
                 if GLib.get_monotonic_time()<deadline:
                     return True
-            view.sending = False
-            view.attachments.set_sensitive(True)
-            view.editor.set_editable(True)
-            if from_queue is not None:
-                session.queue.insert(0,from_queue)
-                session.queue_paused = True
-                view.render_queue()
-            view.show_panel('input',self.visible_text(),session.cursor_line())
-            self.notice('Check the agent input before pressing Enter.')
-            return False
+            return finish(False)
         GLib.timeout_add(24,confirm)
 
     def insert_draft(self):
+        if self.composer.voice.state or self.composer.sending:
+            return
         if self.composer.attachments.pending:
             self.notice('Preparing the attachment…')
             return
@@ -2336,7 +2430,10 @@ class Project(Gtk.ApplicationWindow):
                 for ln in item.live_notes[:2]:
                     card.append(label('Live: '+ln,'usage-sub',tooltip_text=ln))
                 if item.note:
-                    card.append(label(item.note,'usage-sub'))
+                    note = label(item.note,'usage-sub',tooltip_text=item.note)
+                    note.set_wrap(True)
+                    note.set_ellipsize(Pango.EllipsizeMode.NONE)
+                    card.append(note)
                 body.append(card)
             return False
 
@@ -2464,6 +2561,8 @@ class Relay(Gtk.Application):
         for w in self.projects.values():
             for s in w.sessions:
                 changed |= s.update()
+                if s.queue:
+                    w.drain_queue(s)
             if changed or self.polls%20==1:
                 w.load_titles()
         if changed:

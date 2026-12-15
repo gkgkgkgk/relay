@@ -1,0 +1,125 @@
+"""PTY boundary regressions. No accounts, live agents or user input required."""
+from pathlib import Path
+from types import SimpleNamespace as NS
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+from app import Project, GLib, Gtk
+import approvals
+import dictation
+import interface
+import usage
+
+
+class InteractionTests(unittest.TestCase):
+    def test_cancel_never_deletes_a_dropped_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            original = Path(root,'photo.png')
+            original.write_bytes(b'user data')
+            session = NS(queue=[dict(id='a',temps=[original])],queue_paused=True)
+            Project.cancel_queued(NS(composer=None,notice=Mock()),session,'a')
+            self.assertFalse(session.queue)
+            self.assertEqual(original.read_bytes(),b'user data')
+
+    def navigate(self,screens,target=2,slash=False):
+        screens = iter(screens)
+        current = next(screens)
+        session = NS(pid=123,agent_active=lambda:True,term=Mock(),confirmed=None,
+                     screen=lambda:current,navigating=False,direct='slash' if slash else 'choice',
+                     cursor_line=lambda:(3,'› /'),capture_colors=Mock(),live_bg=set(),live_colors={})
+        window = NS(notice=Mock(),app=Mock())
+        sig = (approvals.parse_slash(current,session.cursor_line()) if slash else approvals.parse(current)).signature
+        callbacks = []
+        with patch.object(GLib,'timeout_add',side_effect=lambda ms,fn:callbacks.append(fn)):
+            Project.navigate_menu(window,session,target,sig,slash,False)
+            for current in screens:
+                if not callbacks or not callbacks[0]():
+                    break
+        return [c.args[0] for c in session.term.feed_child.call_args_list]
+
+    def test_delayed_repaint_steps_once_and_waits_for_confirmation(self):
+        before = 'Proceed?\n$ make test\n› 1. Yes\n  2. No'
+        after = 'Proceed?\n$ make test\n  1. Yes\n› 2. No'
+        self.assertEqual(self.navigate([before,before,before,after]),[approvals.DOWN,approvals.ENTER])
+        self.assertEqual(self.navigate([before,after.replace('test','install')]),[approvals.DOWN])
+
+    def test_stale_approval_above_prompt_is_inert(self):
+        self.assertIsNone(approvals.parse('Proceed?\n› 1. Yes\n  2. No\n› '))
+
+    def test_slash_never_guesses_or_confirms_a_replaced_command(self):
+        before = '› /\n❯ /cost  Usage\n  /model  Choose model'
+        after = '› /\n  /cost  Usage\n❯ /model  Choose model'
+        self.assertEqual(self.navigate([before,after],1,True),[approvals.DOWN,approvals.ENTER])
+        self.assertEqual(self.navigate([before,after.replace('/model','/exit')],1,True),[approvals.DOWN])
+        self.assertEqual(self.navigate([before.replace('❯',' ')],0,True),[])
+
+    def test_slash_does_not_reopen_old_commands(self):
+        self.assertIsNone(approvals.parse_slash('› /cost\nStats\n› ',(2,'› ')))
+
+    def test_background_delivery_uses_the_original_session(self):
+        adj = NS(get_page_size=lambda:20,get_upper=lambda:20,get_value=lambda:0)
+        term = Mock()
+        term.get_vadjustment.return_value = adj
+        item = dict(payload='queued',refs=[],text='queued',id=1)
+        session = NS(term=term,pid=5,brand=interface.BRANDS['codex'],queue=[item],settle=None,
+                     agent_active=lambda:True,state='unknown',direct=None,sending=False,image_refs=[],
+                     screen=lambda:'› ',cursor_line=lambda:(2,'› '),queue_after=0,queue_paused=False)
+        w = NS(active=object(),composer=None,_record_sent=Mock())
+        w._submit_payload = lambda *args,**kwargs: Project._submit_payload(w,*args,**kwargs)
+        with patch.object(GLib,'timeout_add') as timer:
+            Project.drain_queue(w,session)
+            term.paste_text.assert_called_once_with('queued')
+            session.screen = lambda:'› queued'
+            session.cursor_line = lambda:(8,'› queued')
+            timer.call_args.args[1]()
+        term.feed_child.assert_called_once_with(b'\r')
+        self.assertFalse(session.queue or session.sending)
+        w._record_sent.assert_called_once_with(session,'queued')
+
+    def test_echo_is_bound_to_current_input(self):
+        self.assertFalse(interface.echoed('❯ [Pasted text #1 +3 lines]\nresult\n❯ other',
+                                         (7,'❯ other'),'a\nb'))
+        self.assertFalse(interface.echoed('❯ [Pasted text #1 +3 lines]',None,'a\nb',allow_chip=False))
+        self.assertTrue(interface.echoed('❯ first\n\n  second\n─────────',None,'first\n\nsecond'))
+        self.assertFalse(interface.echoed('❯ first\n  second extra',None,'first\nsecond'))
+        self.assertEqual(interface.input_field('prior\n❯ first\n  second\n─────────',None),'❯ first\n  second')
+
+    def test_long_scrollback(self):
+        h = interface.Scrollback()
+        for i in range(3000):
+            h.capture(f'line {i}\nline {i+1}\nline {i+2}',80)
+        self.assertEqual(len(h.history),2999)
+        self.assertEqual(h.history[0],'line 0')
+
+    def test_colored_limits_and_dynamic_working_label(self):
+        warning = 'You’ve hit your usage limit. Try later.'
+        body,footer,info = interface.parse_screen(f'Done\n✻ Simmering… (40s · 1.2k tokens)\n{warning}\n❯ ')
+        self.assertEqual((body,footer,info.verb),('Done',warning,'Simmering'))
+        self.assertEqual(interface.status_color(warning,{}),'#f4ad70')
+        self.assertEqual(interface.status_color(warning,{warning:'#ee9955'}),'#ee9955')
+
+    def test_multiline_prompt_includes_lists_code_and_blank_lines(self):
+        lines = ['❯ Check this','','','  # Heading','  ```','  ! npm test','  ```','Results']
+        view = NS(brand=interface.BRANDS['claude'],session=NS(bg_lines=set(),sent_lines={s.strip() for s in lines[3:7]}))
+        self.assertEqual(interface.LiveView._classify_user_lines(view,lines),[True]*7+[False])
+
+    def test_dictation_silence_and_insertion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp,'silent.wav')
+            with wave.open(str(path),'wb') as audio:
+                audio.setparams((1,2,16000,0,'NONE',''))
+                audio.writeframes(bytes(32000))
+            self.assertEqual(dictation.transcribe(path),'')
+        session = NS(draft=Gtk.TextBuffer())
+        session.draft.set_text('Keep this')
+        voice = dictation.Voice(NS(session=session,running=False,window=NS(sessions=[session])))
+        voice.finish('new words','')
+        self.assertEqual(session.draft.get_text(*session.draft.get_bounds(),True),'Keep this new words')
+
+    def test_bad_provider_schema_is_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home/'.claude.json').write_text('{"cachedUsageUtilization": [1]}')
+            self.assertEqual(len(usage.collect(home=home)),3)
