@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -eu
+: "${RELAY_STATUS_FILE:?Run inside a Relay shell}"
+case "${1-}" in
+  working|waiting|approval|completed|failed|unknown) ;;
+  *) echo 'usage: relay-status working|waiting|approval|completed|failed|unknown' >&2; exit 2 ;;
+esac
+tmp=$(mktemp "$RELAY_STATUS_FILE.XXXXXX")
+printf '%s\n' "$1" > "$tmp"
+mv "$tmp" "$RELAY_STATUS_FILE"

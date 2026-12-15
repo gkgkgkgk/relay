@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+root=$(dirname "$(realpath "$0")")
+if [[ ! -x "$root/runtime/bin/relay-python" || "$root/default.nix" -nt "$root/runtime" ]]; then
+  nix build --impure -f "$root/default.nix" -o "$root/runtime"
+fi
+exec "$root/runtime/bin/relay-python" "$root/app.py" "$@"

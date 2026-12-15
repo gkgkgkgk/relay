@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+if (( !$# )); then echo "usage: relay-run COMMAND [ARG ...]" >&2; exit 2; fi
+relay-status working || exit 1
+"$@"
+result=$?
+if (( result == 0 )); then relay-status completed; else relay-status failed; fi
+exit "$result"

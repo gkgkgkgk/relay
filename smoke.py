@@ -1,0 +1,543 @@
+import os
+import sys
+import subprocess
+if os.environ.get('RELAY_TEST_PACKAGE'):
+    sys.path.insert(0,'result/lib/relay')
+import tempfile
+test_state = tempfile.TemporaryDirectory()
+os.environ['XDG_STATE_HOME'] = test_state.name
+from app import Relay, GLib, Gtk, Path, Vte, content
+from activity import infer
+assert infer('text')=='unknown'
+assert infer('Would you like to run this command?\n› 1. Yes, proceed')=='approval'
+assert infer('Esc to interrupt')=='working'
+app = Relay()
+app.set_application_id('dev.relay.Smoke.p'+str(os.getpid()))
+passed = False
+def steps():
+    global passed
+    w = app.projects[Path.cwd()]
+    a = w.active
+    assert a.pid
+    if os.environ.get('RELAY_MOUSE_TEST'):
+        import runpy
+        helpers=runpy.run_path(os.environ['RELAY_MOUSE_TEST'])
+        helpers['click'](510,180,1,1)
+        yield 150
+        assert not w.composer
+        a.glide.duration=850000
+        helpers['type_a']()
+        yield 150
+        assert 0 < a.glide.progress < 1
+        if os.environ.get('SHOT'):
+            subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-typing.png'],check=True)
+        a.glide.duration=92000
+        yield 140
+        assert a.glide.progress>=1
+        a.term.feed_child(b'\x15')
+    for _ in range(3):
+        w.sidebar()
+        yield 300
+        assert not w.side.get_mapped()
+        w.sidebar()
+        yield 300
+        assert w.side.get_mapped()
+    if os.environ.get('RELAY_MOUSE_TEST'):
+        import runpy
+        click = runpy.run_path(os.environ['RELAY_MOUSE_TEST'])['click']
+        assert not w.strip.get_mapped()
+        w.sidebar()
+        yield 250
+        assert w.strip.get_mapped()
+        click(760,72,1,2)
+        yield 450
+        assert len(w.sessions)==2,'failed to open with double click'
+        click(55,72,2,1)
+        yield 300
+        assert w.dialog,'middle click did not open close confirmation'
+        w.dialog.response(2)
+        yield 250
+        assert len(w.sessions)==1 and w.active!=a
+        w.sidebar()
+        yield 250
+        click(100,350,1,2)
+        yield 350
+        assert len(w.sessions)==2, 'Double click on empty sidebar failed'
+        w.remove(w.active)
+        yield 200
+        click(100,135,2,1)
+        yield 200
+        assert w.dialog, "Sidebar middle click failed"
+        w.dialog.response(0)
+        yield 150
+        a=w.active
+    a.term.feed_child(b'printf "test-%d\\n" 417; relay-status approval\n')
+    yield 700
+    app.poll()
+    assert 'test-417' in str(a.term.get_text_format(Vte.Format.TEXT))
+    assert app.requests()==[a]
+    import tempfile, shutil
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp)/'codex'
+        exe.write_text('#!' + os.environ['SHELL'] + '\nsleep 2\n')
+        exe.chmod(0o700)
+        a.term.feed_child(f'relay-status unknown; {exe} 2\n'.encode())
+        yield 900
+        app.poll()
+        assert a.name=='Codex' and a.state=='unknown', (a.name,a.state)
+        assert w.composer
+        app.refresh()
+        assert w.composer
+        yield 1250
+    a.term.feed_child(b'relay-status approval\n')
+    yield 900
+    app.poll()
+    w.new()
+    app.open_path('bin')
+    yield 600
+    assert len(app.projects)==2 and len(w.sessions)==2
+    other = app.projects[Path.cwd()/'bin']
+    assert w.accent!=other.accent
+    assert app.library.accent(w.path)==w.accent
+    from app import Gdk
+    ctrl = Gdk.ModifierType.CONTROL_MASK
+    other.key(None,Gdk.KEY_Alt_L,0,0)
+    yield 180
+    assert not other.identity.get_visible() and not w.identity.get_visible()
+    assert not other.key(None,Gdk.KEY_Left,0,Gdk.ModifierType.ALT_MASK)
+    assert not w.identity.get_visible()
+    other.key(None,Gdk.KEY_Tab,0,Gdk.ModifierType.ALT_MASK)
+    yield 100
+    assert other.identity.get_visible() and w.identity.get_visible()
+    if os.environ.get('SHOT'):
+        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-alt.png'],check=True)
+    other.released(None,Gdk.KEY_Alt_L)
+    assert not w.identity.get_visible()
+    other.switch()
+    other.key(None,Gdk.KEY_Return,0,0)
+    original = w.active
+    other.key(None,Gdk.KEY_Return,0,0)
+    assert w.active is original and other.switch_results is None
+    other.select(other.active)
+    yield 150
+    assert other.key(None,Gdk.KEY_space,0,ctrl)
+    yield 200
+    assert not any(d.get_transient_for()==other for d in Gtk.Window.list_toplevels())
+    results = other.switch_results
+    if os.environ.get('SHOT'):
+        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-switch.png'],check=True)
+    assert len(list(results))==2 and all(not r.session for r in results)
+    assert results.get_selected_row().target==w
+    other.key(None,Gdk.KEY_Return,0,0)
+    yield 180
+    assert results.get_selected_row().session==w.active
+    if os.environ.get('SHOT'):
+        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-expanded.png'],check=True)
+    target = next(row for row in results if row.session==a)
+    results.emit('row-activated',target)
+    yield 200
+    assert w.active is target.session and other.switch_results is None
+    assert w.get_focus() == w.active.term
+    other.jump()
+    assert w.active is a
+    w.ask_close()
+    w.dialog.response(1)
+    assert not w.get_visible()
+    app.open_path('.')
+    assert w.get_visible() and w.active is a
+    a.term.feed_child(b'relay-run false\n')
+    yield 500
+    app.poll()
+    assert a.state=='failed'
+    yield 200
+    assert 'Relay' in content('README.md').get_text()
+    assert content('icons/sidebar-show.svg').get_paintable()
+    w.show_file('README.md')
+    yield 100
+    assert w.reader is not None
+    w.key(None,Gdk.KEY_Escape,0,0)
+    assert w.reader is None
+    if os.environ.get('SHOT'):
+        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay.png'],check=True)
+    for fn in [w.help,w.usage,w.find,w.rename]:
+        fn()
+        yield 120
+        d = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
+        if fn == w.find:
+            d.get_child().get_first_child().set_text('test')
+        d.destroy()
+    import chats
+    from unittest.mock import patch
+    from uuid import uuid4
+    saved_path = os.environ['PATH']
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,PATH=''):
+        os.environ['PATH'] = tmp+':'+saved_path
+        from gi.repository import GdkPixbuf
+        icon=GdkPixbuf.Pixbuf.new_from_file_at_scale('icons/folder-open.svg',128,128,True)
+        icon.savev(str(Path(tmp)/'example.png'),'png',[],[])
+        for provider in ('claude','codex','agy'):
+            exe = Path(tmp)/provider
+            exe.write_text('#!'+os.environ['SHELL']+r"""
+printf '\033[?1049h\033[?25l\033[H\033[2J'
+printf '❯ Can you check the sidebar?\r\n## Project tests\r\n\r\nThe terminal redraw passes.\r\n'
+while [ ! -f "$0.next" ]; do sleep 0.03; done
+printf '\140\140\140diff\r\n-old title\r\n+new title\r\n\140\140\140\r\n'
+printf 'The **sidebar** and `cursor` are working.\r\n![Folder](example.png)\r\n'
+printf '⏺ Bash(echo test)\r\n'
+printf '  ⎿  All checks passed\r\n\r\nTry the following command\r\n  ! echo hello\r\n'
+printf '❯ '
+IFS= read -r reply
+printf '%s' "$reply" > "$0.received"
+printf 'Streaming the'
+while [ ! -f "$0.finish" ]; do sleep 0.03; done
+printf ' rest.\r\n❯ '
+sleep 10
+""")
+            exe.chmod(0o700)
+            w.new(chats.command(provider,project=Path(tmp)),cwd=Path(tmp))
+            yield 300
+            src=w.active
+            app.poll()
+            assert src.brand.provider==provider
+            assert w.composer and w.composer.brand.provider==provider
+            w.key(None,Gdk.KEY_Escape,0,0)
+            assert w.composer
+            yield 160
+            view=w.composer
+            # Re-selecting the active tab must not tear down and recreate LiveView.
+            w.select(src)
+            assert w.composer is view
+            assert 'terminal redraw' in view.last and 'echo hello' not in view.last
+            prompt = view.buf.get_start_iter().forward_search('Can you check',Gtk.TextSearchFlags.TEXT_ONLY,None)
+            assert prompt and prompt[0].has_tag(view.buf.get_tag_table().lookup('user'))
+            with patch.object(w,'visible_text',return_value='Intro\n❯ First line\n  Second line\nAnswer\n─ Worked for 1s ───\n› \n  gpt-5 high · 42% context left'):
+                view.refresh()
+                assert view.footer.get_visible() and '42%' in view.footer.get_text()
+                assert '42%' not in view.last
+                u2 = view.buf.get_start_iter().forward_search('Second line',Gtk.TextSearchFlags.TEXT_ONLY,None)
+                assert u2 and u2[0].has_tag(view.buf.get_tag_table().lookup('user'))
+                meta = view.buf.get_start_iter().forward_search('Worked for',Gtk.TextSearchFlags.TEXT_ONLY,None)
+                assert meta and meta[0].has_tag(view.buf.get_tag_table().lookup('meta'))
+            view.refresh()
+            if provider=='claude':
+                logo = ' ▐▛███▛█   Claude Code\n▝▜██████▀  Model\n ▝▝   ▝▝   Folder'
+                with patch.object(w,'visible_text',return_value=logo+'\n❯ ') as screen:
+                    view.refresh()
+                    yield 100
+                    assert view.buf.get_text(*view.buf.get_bounds(),True)==logo
+                    screen.return_value='\n'.join('terminal line '+str(i) for i in range(100))
+                    view.refresh()
+                    yield 200
+                    adj = view.scroll.get_vadjustment()
+                    assert adj.get_upper()>adj.get_page_size()
+                    assert adj.get_value()+adj.get_page_size()>=adj.get_upper()-1,(adj.get_value(),adj.get_page_size(),adj.get_upper(),view.follow)
+                    w.key(None,Gdk.KEY_Page_Up,0,0)
+                    yield 100
+                    pos = adj.get_value()
+                    assert not view.follow
+                    screen.return_value+='\nnew output'
+                    view.refresh()
+                    yield 160
+                    assert abs(adj.get_value()-pos)<2,(pos,adj.get_value())
+                    w.key(None,Gdk.KEY_Page_Down,0,0)
+                    w.key(None,Gdk.KEY_Page_Down,0,0)
+                    assert view.follow
+                view.refresh()
+            Path(str(exe)+'.next').touch()
+            yield 180
+            assert 'echo hello' in view.last
+            assert '## ' not in view.buf.get_text(*view.buf.get_bounds(),True)
+            added = view.buf.get_start_iter().forward_search('+new title',Gtk.TextSearchFlags.TEXT_ONLY,None)
+            assert added and added[0].has_tag(view.buf.get_tag_table().lookup('added'))
+            assert len(view.images)==1 and view.images[0][1].get_paintable()
+            assert 'echo hello' in view.buf.get_text(*view.buf.get_bounds(),True)
+            from gi.repository import Gio
+            src.draft.set_text('First line\nSecond line\nThird line')
+            src.draft.place_cursor(src.draft.get_end_iter())
+            view.editor.scroll_mark_onscreen(src.draft.get_insert())
+            yield 180
+            assert view.editor.get_vadjustment().get_value()==0
+            src.draft.set_text('')
+            assert view.attachments.add_files([Gio.File.new_for_path(str(Path(tmp)/'example.png'))])
+            assert not src.draft.get_char_count()
+            yield 180
+            assert next(iter(view.attachments.previews.values())).get_paintable()
+            view.attachments.clear()
+            assert not view.attachments.get_visible()
+            clipboard = w.get_clipboard()
+            clipboard.set(Gdk.Texture.new_for_pixbuf(icon))
+            w.key(None,Gdk.KEY_v,0,ctrl)
+            yield 250
+            assert len(src.dropped)==1 and not src.draft.get_char_count()
+            assert next(iter(view.attachments.previews.values())).get_paintable()
+            assert next(iter(src.dropped.values())).stat().st_mode & 0o777==0o600
+            clipboard.set('What should I test next?')
+            w.key(None,Gdk.KEY_V,0,ctrl|Gdk.ModifierType.SHIFT_MASK)
+            yield 160
+            assert src.draft.get_text(*src.draft.get_bounds(),True)=='What should I test next?'
+            src.status.write_text('working')
+            app.poll()
+            view.indicator()
+            yield 80
+            phase=view.wave.t
+            yield 90
+            assert view.wave.get_visible() and phase!=view.wave.t,(phase,view.wave.t,src.state,view.wave.get_visible(),view.get_mapped())
+            assert view.pill.shown and view.pill_words=='Thinking','working pill hidden'
+            assert view.stop_btn.get_visible(),'stop button hidden while working'
+            assert w.cache[('row',src)].liquid.active,'working row has no liquid'
+            if provider=='claude':
+                # Queue a follow-up while working, then cancel it cleanly.
+                saved_draft = src.draft.get_text(*src.draft.get_bounds(),True)
+                saved_dropped = dict(src.dropped)
+                src.draft.set_text('Queued follow-up\nsecond line')
+                w.send_live()
+                assert len(src.queue)==1 and view.queue_box.get_visible()
+                w.cancel_queued(src,src.queue[0]['id'])
+                assert not src.queue and not view.queue_box.get_visible()
+                src.dropped.update(saved_dropped)
+                src.draft.set_text(saved_draft)
+            if os.environ.get('SHOT'):
+                subprocess.run([os.environ['SHOT'],'-window','root',f'/tmp/relay-live-{provider}.png'],check=True)
+            src.status.write_text('unknown')
+            app.poll()
+            if provider!='claude':
+                view.attachments.clear()
+            import attachments
+            expected = attachments.payload(src,'What should I test next?')
+            view.indicator()
+            view.actions()
+            yield 100
+            assert {row.action_item.value for row in w.action_list if isinstance(row,Gtk.ListBoxRow)}=={'echo test','echo hello','example.png'}
+            w.key(None,Gdk.KEY_Escape,0,0)
+            w.message_actions('› setup\n! npm install\n! npm test\n› verify\n! npm test\n! npm run lint\n❯ ',Path(tmp))
+            yield 180
+            assert w.action_list.get_selected_row().action_item.value=='npm test'
+            assert w.action_list.get_row_at_index(0).get_header().get_text().startswith('Latest reply')
+            assert w.action_list.get_row_at_index(2).get_header().get_text().startswith('Previous reply')
+            if os.environ.get('SHOT'):
+                subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-groups.png'],check=True)
+            w.key(None,Gdk.KEY_Up,0,0)
+            assert w.action_list.get_selected_row().action_item.value=='npm test'
+            w.key(None,Gdk.KEY_Escape,0,0)
+            if provider=='codex':
+                with patch.object(chats,'live_key',return_value=(provider,str(uuid4()))), patch.object(
+                        chats,'recent_replies',return_value=[('latest','! npm test'),('old','! npm install')]):
+                    w.run_selection()
+                    for _ in range(80):
+                        yield 25
+                        if w.action_list is not None and w.action_list.get_row_at_index(1) is not None:
+                            break
+                    assert w.action_list.get_selected_row().action_item.value=='npm test'
+                    assert w.action_list.get_row_at_index(1).action_item.value=='npm install'
+                    w.dismiss_actions()
+            if not w.composer:
+                w.compose()
+            assert w.composer.editor.get_buffer().get_char_count()>0
+            yield 180
+            assert not w.composer.attachments.pending
+            w.send_live()
+            yield 220
+            for _ in range(40):
+                if Path(str(exe)+'.received').exists():
+                    break
+                yield 25
+            assert Path(str(exe)+'.received').read_text()==expected
+            assert not src.dropped and 'clip-' not in w.composer.last
+            for _ in range(40):
+                if w.composer and 'Streaming the' in w.composer.last:
+                    break
+                yield 25
+            assert w.composer and 'Streaming the' in w.composer.last
+            Path(str(exe)+'.finish').touch()
+            for _ in range(40):
+                yield 25
+                if 'Streaming the rest.' in w.composer.last:
+                    break
+            assert 'Streaming the rest.' in w.composer.last
+            if provider=='claude':
+                # Up arrow recalls sent prompt; Down restores unsent draft.
+                src.draft.set_text('in progress')
+                src.draft.place_cursor(src.draft.get_start_iter())
+                assert w.navigate_history(True)
+                assert src.draft.get_text(*src.draft.get_bounds(),True)=='What should I test next?'
+                assert w.navigate_history(False)
+                assert src.draft.get_text(*src.draft.get_bounds(),True)=='in progress'
+                src.draft.set_text('')
+            src.draft.set_text('Leave this prompt for review')
+            w.insert_draft()
+            for _ in range(80):
+                yield 25
+                if w.composer and src.direct=='input' and not src.draft.get_char_count():
+                    break
+            # Input mode must survive the moment before the CLI echoes the paste.
+            for _ in range(12):
+                yield 25
+                assert src.direct=='input'
+            assert w.composer and src.direct=='input' and not src.draft.get_char_count()
+            w.run_selection()
+            assert w.action_list is not None
+            w.remove(src)
+            assert not w.action_list and w.active.term.is_sensitive()
+    w.new([os.environ['SHELL'],'-c','echo "$ echo relay-run-ok"; sleep 8'],w.path/'bin')
+    yield 450
+    src = w.active
+    clipboard = w.get_clipboard()
+    clipboard.set('clipboard-original')
+    src.term.select_all()
+    assert src.term.get_text_selected(Vte.Format.TEXT).strip()=='$ echo relay-run-ok'
+    assert w.key(None,Gdk.KEY_Return,0,ctrl)
+    yield 700
+    cmd = w.active
+    assert 'relay-run-ok' in cmd.term.get_text_format(Vte.Format.TEXT)
+    assert cmd.pid and cmd.argv is None
+    assert cmd.directory()==w.path/'bin'
+    contents = []
+    clipboard.read_text_async(None, lambda c,res:contents.append(c.read_text_finish(res)))
+    yield 150
+    assert contents==['clipboard-original']
+    w.remove(cmd)
+    w.remove(src)
+    w.new([os.environ['SHELL'],'-c','echo "▶ echo first ◀"; echo "▶ echo chosen ◀"; sleep 10'])
+    yield 400
+    src = w.active
+    w.key(None,Gdk.KEY_Return,0,ctrl)
+    assert w.action_list and len(list(w.action_list))==2
+    w.key(None,Gdk.KEY_Down,0,0)
+    w.key(None,Gdk.KEY_Return,0,0)
+    yield 500
+    assert 'chosen' in w.active.term.get_text_format(Vte.Format.TEXT) and w.active!=src
+    w.remove(w.active)
+    w.remove(src)
+    w.new([os.environ['SHELL'],'-c','echo "▶ echo single ◀"; sleep 10'])
+    yield 350
+    src = w.active
+    w.key(None,Gdk.KEY_Return,0,ctrl)
+    yield 450
+    assert w.active!=src and 'single' in w.active.term.get_text_format(Vte.Format.TEXT)
+    w.remove(w.active)
+    w.remove(src)
+    with tempfile.TemporaryDirectory() as tmp:
+        from gi.repository import GdkPixbuf
+        root=Path(tmp)
+        pix=GdkPixbuf.Pixbuf.new_from_file_at_scale('icons/folder-open.svg',128,128,True)
+        pix.savev(str(root/'folder.png'),'png',[],[])
+        report = root/'report.md'
+        report.write_text('# Session report\n\n**Relay** ran the tests. Here is the `folder.png` asset.\n\n'
+                          '![Local image](folder.png)\n\n| Feature | Result |\n|---|---|\n| Preview | Passed |\n'
+                          '\n```bash\nnpm test\n```')
+        w.new([os.environ['SHELL'],'-c','printf "%s\\n" "! echo claude-ok" "![Asset](folder.png)" "[Report](report.md)"; sleep 20'],root)
+        yield 400
+        src=w.active
+        w.key(None,Gdk.KEY_Return,0,ctrl)
+        assert [row.action_item.kind for row in w.action_list]==['Run','Preview','Preview']
+        if os.environ.get('SHOT'):
+            yield 220
+            subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-options.png'],check=True)
+        w.key(None,Gdk.KEY_Down,0,0)
+        w.key(None,Gdk.KEY_Return,0,0)
+        yield 230
+        child=w.read_scroll.get_child().get_child()
+        assert isinstance(child,Gtk.Picture) and child.get_paintable()
+        w.key(None,Gdk.KEY_Escape,0,0)
+        w.key(None,Gdk.KEY_Return,0,ctrl)
+        w.key(None,Gdk.KEY_Up,0,0)
+        w.key(None,Gdk.KEY_Return,0,0)
+        yield 350
+        view=w.read_scroll.get_child().get_child()
+        assert any(isinstance(item,Gtk.Picture) and item.get_paintable() for item in view)
+        assert any(isinstance(item,Gtk.Label) and 'Session report' in item.get_text() for item in view)
+        if os.environ.get('SHOT'):
+            subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-report.png'],check=True)
+        w.key(None,Gdk.KEY_Escape,0,0)
+        w.key(None,Gdk.KEY_Return,0,ctrl)
+        w.key(None,Gdk.KEY_Return,0,0)
+        yield 450
+        assert w.active!=src and 'claude-ok' in w.active.term.get_text_format(Vte.Format.TEXT)
+        w.remove(w.active)
+        w.key(None,Gdk.KEY_M,0,ctrl|Gdk.ModifierType.SHIFT_MASK)
+        assert w.reader and w.active==src
+        w.key(None,Gdk.KEY_Escape,0,0)
+        w.remove(src)
+    w.run_text('echo first\necho second',w.path,True)
+    dialog = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
+    assert dialog.get_title()=='Run in a new terminal'
+    dialog.destroy()
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp)/'claude'
+        exe.write_text('#!'+os.environ['SHELL']+'\nprintf "%s\\n" "$@" > "'+tmp+'/args"\nsleep 8\n')
+        exe.chmod(0o700)
+        items = [chats.Chat(p,str(uuid4()),w.path,title,__import__('time').time()-age,None,'Example')
+                 for p,title,age in [('codex','Build artifact previews',45),('claude','Terminal search and navigation',3600),
+                                      ('agy','Investigate workspace focus',88000)]]
+        with patch.dict(os.environ,PATH=tmp+':'+os.environ['PATH']), patch.object(chats,'history',return_value=(items,[])):
+            w.history()
+            yield 500
+            d = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
+            panel = d.get_child()
+            search = panel.get_first_child()
+            controls = search.get_next_sibling()
+            results = controls.get_next_sibling().get_next_sibling().get_child()
+            if isinstance(results,Gtk.Viewport):
+                results = results.get_child()
+            assert results.get_row_at_index(2).chat==items[2]
+            if os.environ.get('SHOT'):
+                subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-chats.png'],check=True)
+            results.get_row_at_index(2).get_child().get_last_child().get_prev_sibling().get_prev_sibling().emit("clicked")
+            assert results.get_row_at_index(2) is None
+            controls.get_first_child().get_next_sibling().emit("clicked")
+            assert results.get_row_at_index(0).chat==items[2]
+            results.get_row_at_index(0).get_child().get_last_child().emit("clicked")
+            controls.get_first_child().emit("clicked")
+            assert results.get_row_at_index(2).chat==items[2]
+            search.set_text('Claude')
+            row = results.get_row_at_index(0)
+            assert row.chat==items[1]
+            row.get_child().get_last_child().emit('clicked')
+            yield 550
+            args = (Path(tmp)/'args').read_text().splitlines()
+            assert args[:2]==['--resume',items[1].id] and 'Relay handoff' in args[-1]
+            assert w.active.chat==items[1]
+            w.remove(w.active)
+            from archive import FORTNIGHT
+            recovery = chats.Chat('codex',str(uuid4()),w.path,'Previous design',1,None,'Recovery fixture')
+            app.library.sync(w.path,[recovery],now=1)
+            app.library.sync(w.path,[recovery],now=1+2*FORTNIGHT)
+            w.history()
+            yield 450
+            d = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
+            controls = d.get_child().get_first_child().get_next_sibling()
+            controls.get_first_child().get_next_sibling().get_next_sibling().emit('clicked')
+            results = controls.get_next_sibling().get_next_sibling().get_child()
+            if isinstance(results,Gtk.Viewport):
+                results = results.get_child()
+            row = results.get_row_at_index(0)
+            assert row.chat.title==recovery.title
+            assert 'Recovery fixture' in row.chat.path.read_text()
+            row.get_child().get_last_child().get_prev_sibling().emit('clicked')
+            yield 450
+            args = (Path(tmp)/'args').read_text().splitlines()
+            assert args[0]=='--append-system-prompt' and str(row.chat.path) in args[-1]
+            assert w.active.chat is None
+            w.remove(w.active)
+    w.close_tab()
+    w.dialog.response(2)
+    assert len(w.sessions)==1
+    other.ask_close()
+    other.dialog.response(2)
+    assert len(app.projects)==1
+    passed = True
+    app.quit()
+it=steps()
+def tick():
+    try:
+        GLib.timeout_add(next(it),tick)
+    except StopIteration:
+        pass
+    except Exception:
+        app.quit()
+        raise
+    return False
+GLib.timeout_add(900,tick)
+app.run(['smoke'])
+assert passed
+print('Smoke passed')

@@ -1,0 +1,346 @@
+"""Read and answer interactive CLI menus (approvals, choices, forms, slash commands).
+
+Nothing here is hardcoded to one CLI version. Detection relies on structural
+terminal patterns:
+  - Numbered `N. label` or cursor-marked `❯ label` choice blocks near the bottom
+  - Optional checkbox markers `[ ]` / `[x]` / `☐` / `☑` for multi-select forms
+  - Slash command completion lists rendered above or below an active `/` prompt
+
+Answers step the CLI's selection one arrow key at a time and press Enter only
+after re-reading the screen confirms the intended option is highlighted.
+"""
+from dataclasses import dataclass
+import re
+
+_MARKERS = r'❯›>▶→●▸'
+_OPTION = re.compile(rf'^\s*(?:([{_MARKERS}])\s*)?(\d{{1,2}})[.)]\s+(\S.*?)\s*$')
+_CURSOR_OPT = re.compile(rf'^(\s*)([{_MARKERS}])\s+(\S.*?)\s*$')
+_CHECKBOX = re.compile(r'^(?:\[([ xX✓✔●•])\]|([☐☑✓◯◉]))\s+(.*)$')
+_HINT = re.compile(r'\s*\((?:esc|y|n|a|p|enter|shift\+tab|tab)[^)]*\)\s*$', re.I)
+_CHROME = re.compile(r'^[\s─━═╭╰╮╯┌└┐┘╔╗╚╝│┃|]*$')
+_FRAME = re.compile(r'^[│┃║|]\s?|\s?[│┃║|]$')
+_NAV_HINT = re.compile(r'(?:↑/↓|↑↓|enter\s+(?:to\s+)?(?:select|confirm|submit)|space\s+to\s+toggle|esc\s+(?:to\s+)?(?:cancel|go\s+back)|tab\s+to\s+switch)', re.I)
+_FREE_TEXT = re.compile(r'^(?:other\b|type\s+(?:something|here|your|a\s+custom)|custom\b|enter\s+custom)', re.I)
+_SLASH_ROW = re.compile(rf'^\s*(?:([{_MARKERS}])\s*)?(/[\w:.-]+)(?:\s{{2,}}|\s+[-–—·]\s+|\s+)(.+?)\s*$|^\s*(?:([{_MARKERS}])\s*)?(/[\w:.-]+)\s*$')
+_PROMPT_LINE = re.compile(r'^\s*[❯›>]\s*(/.*)$')
+_TAB_BAR = re.compile(r'(?:←.*→|tab\b.*\bsubmit|\[\s*\d+\s*/\s*\d+\s*\])', re.I)
+
+UP, DOWN, LEFT, RIGHT, ENTER, ESC, SPACE = (
+    b'\x1b[A', b'\x1b[B', b'\x1b[D', b'\x1b[C', b'\r', b'\x1b', b' '
+)
+
+
+def _split_checkbox(label):
+    m = _CHECKBOX.match(label)
+    if not m:
+        return None, label
+    if m[1] is not None:
+        return m[1].strip() != '', m[3].strip()
+    return m[2] in ('☑', '✓', '◉'), m[3].strip()
+
+
+@dataclass(frozen=True)
+class Option:
+    number: int
+    label: str
+    selected: bool
+    checked: bool | None = None
+    explicit_number: bool = True
+
+    @property
+    def short(self):
+        """A compact button label: 'Yes', 'Always', 'No', or shortened option."""
+        text = _HINT.sub('', self.label)
+        if self.always and not self.negative:
+            # "Yes, and don't ask again…" must not read as a second "Yes".
+            return 'Always'
+        head = re.split(r'[,(—–:]', text, maxsplit=1)[0].strip()
+        if len(head) > 18:
+            head = head[:17].rstrip() + '…'
+        return head or text[:18]
+
+    @property
+    def negative(self):
+        return bool(re.match(r'(?:no|deny|reject|cancel|decline|skip|abort|dismiss)\b', self.label, re.I))
+
+    @property
+    def always(self):
+        return bool(re.search(r"don.?t ask again|always|for this session|remember|allow all", self.label, re.I))
+
+    @property
+    def affirmative(self):
+        return bool(re.match(r'(?:yes|allow|approve|accept|proceed|continue|confirm|trust|run|ok)\b', self.label, re.I))
+
+    @property
+    def free_text(self):
+        return bool(_FREE_TEXT.match(self.label)) or bool(re.search(r'tell .+ what to do|type (?:here|your|something)', self.label, re.I))
+
+
+@dataclass(frozen=True)
+class Menu:
+    question: str
+    context: str
+    options: tuple
+    start: int = 0  # First screen line of the menu block, for trimming the transcript.
+    multi: bool = False
+    tabs: str = ''
+    kind: str = 'approval'  # 'approval' or 'choice'
+
+    @property
+    def selected(self):
+        return next((o for o in self.options if o.selected), None)
+
+    @property
+    def signature(self):
+        return (self.question, tuple((o.number, o.label) for o in self.options))
+
+
+@dataclass(frozen=True)
+class SlashItem:
+    command: str
+    description: str
+    selected: bool
+
+
+@dataclass(frozen=True)
+class SlashMenu:
+    query: str
+    items: tuple
+    start: int = 0
+
+    @property
+    def selected_index(self):
+        return next((i for i, item in enumerate(self.items) if item.selected), 0)
+
+    @property
+    def signature(self):
+        return (self.query, tuple((i.command, i.description) for i in self.items))
+
+
+def _clean(line):
+    return _FRAME.sub('', line.rstrip()).rstrip()
+
+
+def _menu_kind(options, question):
+    if any(o.checked is not None for o in options):
+        return 'choice'
+    if any(o.negative for o in options) and not all(o.negative for o in options):
+        if any(o.affirmative or o.always for o in options) or re.search(
+                r'proceed|allow|run|approve|permission|trust|confirm|want to|would you like', question, re.I):
+            return 'approval'
+    return 'choice'
+
+
+def _extract_header(lines, raw, first):
+    window_start = max(0, first - 18)
+    # Optional step/tab header in multi-question forms.
+    tabs = ''
+    q = next((i for i in range(first - 1, window_start - 1, -1)
+              if lines[i].strip().endswith(('?', ':')) and not _NAV_HINT.search(lines[i])), None)
+    top = None
+    for i in range((q if q is not None else first) - 1, window_start - 1, -1):
+        mark = raw[i].strip()[:1]
+        if mark in ('╭', '┌', '╔') or (mark in ('─', '━', '═') and _CHROME.match(raw[i])):
+            top = i
+            break
+    def text(a, b):
+        return [lines[i].strip() for i in range(a, b) if lines[i].strip() and not _CHROME.match(lines[i])]
+    if q is None:
+        inside = text(top + 1 if top is not None else max(window_start, first - 6), first)
+        question, context = (inside[-1] if inside else ''), inside[:-1]
+    else:
+        question = lines[q].strip()
+        # Claude puts the command above the question, Codex between it and the options.
+        context = (text(top + 1, q) if top is not None else []) + text(q + 1, first)
+        if not tabs:
+            for i in range(q - 1, max(window_start - 1, q - 4), -1):
+                if _TAB_BAR.search(lines[i]):
+                    tabs = lines[i].strip()
+                    break
+    if not tabs and context and _TAB_BAR.search(context[0]):
+        tabs = context.pop(0)
+    start = top if top is not None else (q if q is not None else first)
+    return question, '\n'.join(context[-8:]), start, tabs
+
+
+def _parse_numbered(lines, raw, tail, offset):
+    found = []
+    for i, line in enumerate(tail):
+        m = _OPTION.match(line)
+        if m:
+            found.append((i, m))
+    if not found:
+        return None
+    # The last contiguous block of numbered rows (wrapped labels or blanks may sit between).
+    block = [found[-1]]
+    for item in reversed(found[:-1]):
+        if block[0][0] - item[0] > 4:
+            break
+        block.insert(0, item)
+    numbers = [int(m[2]) for _, m in block]
+    if numbers != list(range(1, len(numbers) + 1)) or len(numbers) < 2:
+        return None
+    marked = [bool(m[1]) for _, m in block]
+    if marked.count(True) != 1:
+        return None
+    options = []
+    for n, (i, m) in enumerate(block):
+        raw_label = m[3]
+        end = block[n + 1][0] if n + 1 < len(block) else min(len(tail), i + 2)
+        for extra in tail[i + 1:end]:
+            if (extra.strip() and not _CHROME.match(extra) and not _NAV_HINT.search(extra)
+                    and extra.startswith('   ') and not _OPTION.match(extra)):
+                raw_label += ' ' + extra.strip()
+            else:
+                break
+        checked, label = _split_checkbox(raw_label.strip())
+        options.append(Option(int(m[2]), label, bool(m[1]), checked=checked, explicit_number=True))
+    first = offset + block[0][0]
+    question, context, start, tabs = _extract_header(lines, raw, first)
+    multi = any(o.checked is not None for o in options)
+    return Menu(question, context, tuple(options), start, multi=multi, tabs=tabs,
+                kind=_menu_kind(options, question))
+
+
+def _parse_unnumbered(lines, raw, tail, offset):
+    """Parse cursor-driven unnumbered choice/form menus (e.g., AGY or checkbox pickers).
+
+    Requires either a navigation hint below the options or explicit checkboxes
+    so ordinary prose/blockquotes are never mistaken for a menu.
+    """
+    has_nav = any(_NAV_HINT.search(l) for l in tail[-5:])
+    marked = [(i, m) for i, l in enumerate(tail) if (m := _CURSOR_OPT.match(l)) and not _NAV_HINT.search(l)]
+    if len(marked) != 1:
+        return None
+    sel_i, sel_m = marked[0]
+    sel_indent = len(sel_m[1])
+    # Collect sibling option lines above and below the selected row with matching text column.
+    sel_text_col = sel_indent + len(sel_m[2]) + 1
+    def is_sibling(line):
+        if not line.strip() or _CHROME.match(line) or _NAV_HINT.search(line):
+            return False
+        if _CURSOR_OPT.match(line) or line.strip().endswith(('?', ':')):
+            return False
+        lead = len(line) - len(line.lstrip(' '))
+        return abs(lead - sel_text_col) <= 2 and lead >= 1
+    # Walk upward and downward from the marked row.
+    rows = [(sel_i, sel_m[3].strip(), True)]
+    i = sel_i - 1
+    while i >= 0:
+        if not tail[i].strip():
+            break
+        if is_sibling(tail[i]):
+            rows.insert(0, (i, tail[i].strip(), False))
+            i -= 1
+        else:
+            break
+    i = sel_i + 1
+    while i < len(tail):
+        if not tail[i].strip() or _NAV_HINT.search(tail[i]) or _CHROME.match(tail[i]):
+            break
+        if is_sibling(tail[i]):
+            rows.append((i, tail[i].strip(), False))
+            i += 1
+        else:
+            break
+    if len(rows) < 2:
+        return None
+    parsed_opts = []
+    for idx, (_, raw_label, sel) in enumerate(rows, 1):
+        checked, label = _split_checkbox(raw_label)
+        parsed_opts.append(Option(idx, label, sel, checked=checked, explicit_number=False))
+    multi = any(o.checked is not None for o in parsed_opts)
+    if not has_nav and not multi:
+        return None
+    # Avoid matching slash command lists as choice menus.
+    if all(o.label.startswith('/') for o in parsed_opts):
+        return None
+    first = offset + rows[0][0]
+    question, context, start, tabs = _extract_header(lines, raw, first)
+    return Menu(question, context, tuple(parsed_opts), start, multi=multi, tabs=tabs,
+                kind=_menu_kind(parsed_opts, question))
+
+
+def parse(screen, window=28):
+    """Return the bottom-most interactive choice/approval menu, or None."""
+    raw = screen.rstrip().splitlines()
+    if not raw:
+        return None
+    lines = [_clean(l) for l in raw]
+    tail = lines[-window:]
+    offset = len(lines) - len(tail)
+    return _parse_numbered(lines, raw, tail, offset) or _parse_unnumbered(lines, raw, tail, offset)
+
+
+def parse_slash(screen, cursor=None, bg_lines=None):
+    """Parse an active CLI slash-command popup rendered above or below the `/` prompt."""
+    lines = screen.splitlines()
+    if not lines:
+        return None
+    row = None
+    if cursor and cursor[1].strip():
+        target = cursor[1].strip()
+        row = next((i for i in range(len(lines) - 1, -1, -1)
+                    if lines[i].strip() == target and _PROMPT_LINE.match(lines[i])), None)
+    if row is None:
+        # Fallback: find the bottom-most prompt line starting with `/`.
+        for i in range(len(lines) - 1, max(-1, len(lines) - 20), -1):
+            if _PROMPT_LINE.match(lines[i]):
+                row = i
+                break
+    if row is None:
+        return None
+    query = _PROMPT_LINE.match(lines[row])[1].strip()
+    if not query.startswith('/'):
+        return None
+
+    def collect(indices):
+        items = []
+        first_idx = None
+        for i in indices:
+            raw_line = _clean(lines[i])
+            if not raw_line.strip():
+                if items:
+                    break
+                continue
+            if _CHROME.match(raw_line) or _NAV_HINT.search(raw_line):
+                if items:
+                    break
+                continue
+            m = _SLASH_ROW.match(raw_line)
+            if m:
+                mark = m[1] or m[4]
+                cmd = m[2] or m[5]
+                desc = (m[3] or '').strip()
+                key = raw_line.strip()
+                sel = bool(mark) or bool(bg_lines and key in bg_lines)
+                items.append(SlashItem(cmd, desc, sel))
+                if first_idx is None:
+                    first_idx = i
+            elif items and raw_line.startswith('   '):
+                # Wrapped description continuation.
+                prev = items[-1]
+                items[-1] = SlashItem(prev.command, (prev.description + ' ' + raw_line.strip()).strip(), prev.selected)
+            elif items:
+                break
+        return items, first_idx
+
+    # Check BELOW the prompt first (Claude Code & Antigravity), then ABOVE (Codex).
+    below, b_start = collect(range(row + 1, min(len(lines), row + 18)))
+    if below:
+        items, start = below, row
+    else:
+        above_rev, _ = collect(range(row - 1, max(-1, row - 18), -1))
+        items = list(reversed(above_rev))
+        start = row - len(items)
+    if not items:
+        return SlashMenu(query, (), row)
+    if not any(i.selected for i in items):
+        items[0] = SlashItem(items[0].command, items[0].description, True)
+    return SlashMenu(query, tuple(items), start)
+
+
+def steps(menu, number):
+    """Arrow keys from the current selection to `number`."""
+    current = menu.selected.number
+    return [DOWN if number > current else UP] * abs(number - current)
