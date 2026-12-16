@@ -29,7 +29,7 @@ class InteractionTests(unittest.TestCase):
         session = NS(pid=123,agent_active=lambda:True,term=Mock(),confirmed=None,
                      screen=lambda:current,navigating=False,direct='slash' if slash else 'choice',
                      cursor_line=lambda:(3,'› /'),capture_colors=Mock(),live_bg=set(),live_colors={})
-        window = NS(notice=Mock(),app=Mock())
+        window = NS(notice=Mock(),app=Mock(),composer=None)
         sig = (approvals.parse_slash(current,session.cursor_line()) if slash else approvals.parse(current)).signature
         callbacks = []
         with patch.object(GLib,'timeout_add',side_effect=lambda ms,fn:callbacks.append(fn)):
@@ -57,6 +57,13 @@ class InteractionTests(unittest.TestCase):
 
     def test_slash_does_not_reopen_old_commands(self):
         self.assertIsNone(approvals.parse_slash('› /cost\nStats\n› ',(2,'› ')))
+
+    def test_slash_tracks_clicked_command_as_cli_window_scrolls(self):
+        before = '› /\n❯ /a  First\n  /b  Second\n  /c  Third'
+        middle = '› /\n❯ /b  Second\n  /c  Third\n  /d  Fourth'
+        after = '› /\n❯ /c  Third\n  /d  Fourth\n  /e  Fifth'
+        self.assertEqual(self.navigate([before,middle,after],2,True),
+                         [approvals.DOWN,approvals.DOWN,approvals.ENTER])
 
     def test_background_delivery_uses_the_original_session(self):
         adj = NS(get_page_size=lambda:20,get_upper=lambda:20,get_value=lambda:0)
@@ -123,3 +130,37 @@ class InteractionTests(unittest.TestCase):
             home = Path(tmp)
             (home/'.claude.json').write_text('{"cachedUsageUtilization": [1]}')
             self.assertEqual(len(usage.collect(home=home)),3)
+
+    def test_claude_prompt_with_companion(self):
+        rule = '─'*76
+        def frame(draft):
+            row = ('❯ '+draft).ljust(79)+'(  ><  )'
+            screen = '\n'.join(['Reply','✻ Brewed for 1s · done 7:55 PM',' '*80+'/\\  /\\',
+                rule+'  ((°)(°))',row,rule+'   ----','? for shortcuts'])
+            return screen,(2+len(draft),row)
+        screen,cursor = frame('')
+        self.assertTrue(interface.prompt_is_empty(screen,cursor,interface.BRANDS['claude']))
+        body,footer = interface.split_screen(screen,cursor)
+        self.assertEqual(body,'Reply\n✻ Brewed for 1s · done 7:55 PM')
+        self.assertNotIn('─',footer)
+        message = 'Leave (><) in this message'
+        screen,cursor = frame(message)
+        self.assertFalse(interface.prompt_is_empty(screen,cursor,interface.BRANDS['claude']))
+        self.assertTrue(interface.echoed(screen,cursor,message))
+        self.assertFalse(interface.echoed(screen,cursor,'Leave'))
+        self.assertFalse(interface.prompt_is_empty('❯    ( >< )',(2,'❯    ( >< )'),interface.BRANDS['claude']))
+
+    def test_long_slash_window_in_both_directions(self):
+        commands = [('❯ ' if i==22 else '  ')+f'/cmd-{i}  Details' for i in range(26)]
+        for rows in (['❯ /']+commands,commands+['❯ /']):
+            menu = approvals.parse_slash('\n'.join(['Previous answer']+rows),(3,'❯ /'))
+            self.assertEqual(menu.selected_index,22)
+            self.assertEqual(len(menu.items),26)
+            self.assertEqual(menu.start,1)
+
+    def test_audio_signal_is_measured_not_simulated(self):
+        import array
+        self.assertEqual(dictation.level(bytes(100)),0)
+        quiet = dictation.level(array.array('h',[150,-150]*100).tobytes())
+        loud = dictation.level(array.array('h',[7000,-7000]*100).tobytes())
+        self.assertTrue(0 < quiet < loud <= 1)

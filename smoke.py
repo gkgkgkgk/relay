@@ -257,9 +257,61 @@ sleep 10
                         assert view.current_slash.selected_index==1 and not view.choice.get_visible()
                         if os.environ.get('SHOT'):
                             subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-slash.png'],check=True)
+                    with patch.object(src,'cursor_line',return_value=(3,'❯ /')):
+                        stable = view.last
+                        for index in (0,8,23,3):
+                            rows = [('❯ ' if n==index else '  ')+f'/cmd-{n}  Details' for n in range(24)]
+                            screen.return_value = 'Earlier reply\n❯ /\n'+'\n'.join(rows)
+                            view.refresh()
+                            yield 90
+                            selected = list(view.slash_listing)[index]
+                            adj = view.slash_scroll.get_vadjustment()
+                            a = selected.get_allocation()
+                            assert selected.has_css_class('selected')
+                            assert adj.get_value()<=a.y and a.y+a.height<=adj.get_value()+adj.get_page_size()+1
+                            assert view.last==stable
+                        yield 250  # A pause between arrows must not weaken repaint protection.
+                        screen.return_value = ''
+                        view.refresh()
+                        assert view.slash_box.get_visible() and view.last==stable
                     screen.return_value = 'Earlier reply\n❯ '
                     view.refresh()
+                    assert view.slash_box.get_visible() and view.last==stable
+                    yield 310
                     assert not src.direct and view.bottom.get_visible()
+                # Feed a synthetic stream to the same button used on the desktop.
+                recorder = Path(tmp)/'audio-fixture'
+                recorder.write_text('#!'+sys.executable+'\nimport sys,time,signal\nsignal.signal(signal.SIGINT,lambda *_:sys.exit())\nwhile True:\n sys.stdout.buffer.write(bytes([0,8,0,248])*400)\n sys.stdout.flush()\n time.sleep(.05)\n')
+                recorder.chmod(0o700)
+                with patch.dict(os.environ,RELAY_RECORDER=str(recorder),RELAY_VOICE_MODEL=str(recorder)), patch('dictation.transcribe',return_value='Mic test') as transcribe:
+                    view.mic.emit('clicked')
+                    yield 500
+                    assert view.voice.recording and view.waveform.get_mapped()
+                    assert max(view.waveform.samples)>0 and view.mic.has_css_class('recording')
+                    view.mic.emit('clicked')
+                    yield 300
+                    assert not view.voice.state and src.draft.get_text(*src.draft.get_bounds(),True)=='Mic test'
+                    assert w.key(None,Gdk.KEY_D,0,ctrl|Gdk.ModifierType.SHIFT_MASK)
+                    yield 150
+                    assert view.voice.recording
+                    w.key(None,Gdk.KEY_Escape,0,0)
+                    yield 180
+                    assert not view.voice.state and transcribe.call_count==1
+                    src.draft.set_text('')
+                # An existing CLI draft must survive both Enter and explicit review.
+                src.draft.set_text('Separate draft')
+                with patch.object(src,'screen',return_value='❯ Already here'), patch.object(
+                        src,'cursor_line',return_value=(14,'❯ Already here')), patch.object(
+                        src.term,'paste_text') as paste, patch.object(src.term,'feed_child') as send:
+                    w.send_live()
+                    assert not src.direct and view.bottom.get_visible()
+                    w.insert_draft()
+                    assert src.direct=='input' and 'Already here' in view.menu_label.get_text()
+                    assert src.draft.get_text(*src.draft.get_bounds(),True)=='Separate draft'
+                    paste.assert_not_called()
+                    send.assert_not_called()
+                src.draft.set_text('')
+                view.show_panel(None,'❯ ',(2,'❯ '))
                 logo = ' ▐▛███▛█   Claude Code\n▝▜██████▀  Model\n ▝▝   ▝▝   Folder'
                 with patch.object(w,'visible_text',return_value=logo+'\n❯ ') as screen:
                     view.refresh()
@@ -342,10 +394,16 @@ sleep 10
                 saved_dropped = dict(src.dropped)
                 original = Path(tmp)/'example.png'
                 assert view.attachments.add_files([Gio.File.new_for_path(str(original))])
-                yield 110
+                for _ in range(40):
+                    if not view.attachments.pending:
+                        break
+                    yield 25
+                assert not view.attachments.pending
                 src.draft.set_text('Queued follow-up\nsecond line')
                 w.send_live()
-                assert len(src.queue)==1 and view.queue_box.get_visible()
+                assert len(src.queue)==1 and view.queue_box.get_visible(), (
+                    src.state,src.direct,src.sending,view.sending,view.voice.state,
+                    view.attachments.pending,src.agent_active(),w.composer is view,len(src.queue))
                 w.cancel_queued(src,src.queue[0]['id'])
                 assert not src.queue and not view.queue_box.get_visible()
                 assert original.exists() and all(path.exists() for path in saved_dropped.values())

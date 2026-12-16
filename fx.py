@@ -603,3 +603,31 @@ class Liquid(Gtk.Widget):
             self.paint(snapshot.append_cairo(rect(-6, -6, w + 12, h + 12)), w, h, True)
             snapshot.pop()
         self.paint(snapshot.append_cairo(rect(0, 0, w, h)), w, h, False)
+
+
+class Waveform(Gtk.DrawingArea):
+    """The last 36 microphone level samples, oldest at the left."""
+    def __init__(self,provider):
+        super().__init__(content_width=144,content_height=30,visible=False,can_target=False)
+        self.colors = [rgb(c) for c in PALETTES[provider][:2]]
+        self.samples = ()
+        self.set_draw_func(self.draw_signal)
+
+    def set_levels(self,samples):
+        self.samples = samples
+        self.queue_draw()
+
+    def draw_signal(self,area,cr,width,height):
+        values = (0.,)*(36-len(self.samples))+self.samples
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        for i,value in enumerate(values):
+            phase = i/35
+            color = mix(*self.colors,phase)
+            x = width*(i+.5)/36
+            radius = value**.8*(height-6)/2
+            for line,alpha in ((4.5,.12*value),(2.4,(.35+.65*phase)*(.46+.54*value))):
+                cr.set_source_rgba(*color,alpha)
+                cr.set_line_width(line)
+                cr.move_to(x,height/2-radius)
+                cr.line_to(x,height/2+radius+.12)
+                cr.stroke()

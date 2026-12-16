@@ -104,7 +104,8 @@ class Attachments(Gtk.Box):
                 self.view.window.notice('Could not preview this image.')
             return False
         job = _WORKERS.submit(GdkPixbuf.Pixbuf.new_from_file_at_scale,str(path),148,116,True)
-        job.add_done_callback(lambda task:GLib.idle_add(ready,task))
+        # Don't let continuous frame callbacks starve a completed attachment.
+        job.add_done_callback(lambda task:GLib.idle_add(ready,task,priority=GLib.PRIORITY_DEFAULT))
 
     def _add(self,path):
         ref = json.dumps(str(path),ensure_ascii=False)
@@ -152,7 +153,7 @@ class Attachments(Gtk.Box):
                     self.view.window.notice('Unable to save the image. Choose an image up to 20 MB.')
             return False
         job = _WORKERS.submit(_save_png,texture,self.view.window.app.runtime.name)
-        job.add_done_callback(lambda task:GLib.idle_add(ready,task))
+        job.add_done_callback(lambda task:GLib.idle_add(ready,task,priority=GLib.PRIORITY_DEFAULT))
         return True
 
     def _dropped(self,_,value,x,y):

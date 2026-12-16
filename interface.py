@@ -16,8 +16,6 @@ import approvals
 from activity import parse_thinking_line
 import fx
 import html as _html
-import json
-import os
 from pathlib import Path
 
 _DECODER = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-preview')
@@ -46,8 +44,56 @@ _FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrup
 _ART = re.compile(r'[\u2580-\u259f]{2,}|[╭╮╰╯┌┐└┘│]')
 _PASTE_CHIP = re.compile(r'\[Pasted\s+(?:text|content|image|clipboard)[^\]]*\]',re.I)
 
+_FRAME_RULE = re.compile(r'^(\s*[─━]{8,})\s{1,}(.{1,36})$')
+
+
+def prompt_frame(screen,cursor):
+    """Exclude Claude's right-hand companion only inside a framed prompt.
+
+    The decorations share terminal rows with the editable input. Use the
+    width of both dividers, never whitespace or the content of a draft alone.
+    """
+    if '❯' not in screen or ('─' not in screen and '━' not in screen):
+        return screen,cursor
+    rows = screen.splitlines()
+    for i in range(len(rows)-2,0,-1):
+        if not rows[i].lstrip().startswith('❯'):
+            continue
+        top = _FRAME_RULE.fullmatch(rows[i-1].rstrip())
+        if not top or not top[2].strip():
+            continue
+        end = next((j for j in range(i+1,len(rows)) if _FRAME_RULE.fullmatch(rows[j].rstrip())),None)
+        if end is None:
+            continue
+        bottom = _FRAME_RULE.fullmatch(rows[end].rstrip())
+        width = min(len(top[1]),len(bottom[1]))
+        if not re.search(r'[^\w\s]',top[2]+bottom[2]):
+            continue
+        for j in range(max(0,i-3),end+1):
+            old = rows[j]
+            if j in (i-1,end):
+                rows[j] = '─'*width
+            elif j<i-1:
+                if len(old)-len(old.lstrip())>=width:
+                    rows[j] = ''
+            elif len(old)>width or not old.isascii():
+                # Slice in terminal columns, including double-width CJK text.
+                pos = 0
+                for k,char in enumerate(old):
+                    if pos>=width:
+                        if char.isspace():
+                            rows[j] = old[:k].rstrip()
+                        break
+                    pos += 0 if GLib.unichar_iszerowidth(char) else 2 if GLib.unichar_iswide(char) else 1
+            if cursor and j>=i and cursor[1].strip()==old.strip():
+                cursor = cursor[0],rows[j]
+        return '\n'.join(rows),cursor
+    return screen,cursor
+
+
 def prompt_row(screen,cursor=None):
     """Find the bottom prompt without interpreting model/status rows as a draft."""
+    screen,cursor = prompt_frame(screen,cursor)
     if agy_prompt.needs_terminal(screen):
         return None,None
     lines = screen.splitlines()
@@ -83,6 +129,7 @@ def claude_suggestion(screen,cursor,brand):
     """Claude can replace its initial hint with a generated next-step suggestion."""
     if not brand or brand.provider!='claude' or not cursor or cursor[0]!=2:
         return False
+    screen,cursor = prompt_frame(screen,cursor)
     row,value = prompt_row(screen,cursor)
     lines = screen.splitlines()
     return bool(value and row and row+1<len(lines) and lines[row].strip()==cursor[1].strip()
@@ -97,6 +144,7 @@ def prompt_is_empty(screen,cursor,brand):
 
 def echoed(screen,cursor,expected,allow_chip=True):
     """Match a single-line or multiline draft, including wraps and CLI paste chips."""
+    screen,cursor = prompt_frame(screen,cursor)
     expected = expected.strip()
     if not expected:
         return False
@@ -164,6 +212,7 @@ _META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brew
 
 def parse_screen(text,cursor=None):
     """Separate transcript, pinned CLI footer, and active thinking metadata."""
+    text,cursor = prompt_frame(text,cursor)
     lines = text.rstrip().splitlines()
     row,value = prompt_row(text,cursor)
     footer = []
@@ -227,6 +276,7 @@ def response(text,cursor=None):
 
 def input_field(screen,cursor):
     """Extract the live editable prompt without duplicating any previous turns."""
+    screen,cursor = prompt_frame(screen,cursor)
     rows = screen.rstrip().splitlines()
     for i in range(len(rows)-1,-1,-1):
         if _PROMPT.fullmatch(rows[i].strip()):
@@ -461,29 +511,6 @@ def line_colors(markup):
     return line_styles(markup)[0]
 
 
-_VOICE = {'mtime':None,'enabled':False,'mode':'hold'}
-
-
-def claude_voice_config():
-    """Read Claude Code's voice settings (enabled + hold/toggle mode)."""
-    path = Path(os.getenv('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))/'settings.json'
-    try:
-        mtime = path.stat().st_mtime_ns
-        if mtime!=_VOICE['mtime']:
-            data = json.loads(path.read_text())
-            voice = data.get('voice') if isinstance(data.get('voice'),dict) else {}
-            enabled = bool(voice.get('enabled',data.get('voiceEnabled')))
-            mode = str(voice.get('mode') or 'hold').lower()
-            _VOICE.update(mtime=mtime,enabled=enabled,mode=mode)
-    except (OSError,ValueError,AttributeError):
-        _VOICE.update(mtime=None,enabled=False,mode='hold')
-    return _VOICE['enabled'],_VOICE['mode']
-
-
-def claude_voice():
-    return claude_voice_config()[0]
-
-
 class Scrollback:
     """Keep lines pushed off an agent screen, ignoring full-screen repaints."""
     def __init__(self):
@@ -617,7 +644,7 @@ class LiveView(Gtk.Box):
         self.buf.create_tag('italic',style=Pango.Style.ITALIC)
         self.buf.create_tag('link',underline=Pango.Underline.SINGLE,foreground=self.brand.accent)
         self.buf.create_tag('muted',foreground='#adadad')
-        self.buf.create_tag('meta',foreground='#9a9da3',scale=.84,pixels_above_lines=5,pixels_below_lines=5)
+        self.meta_tag = self.buf.create_tag('meta',foreground='#a1a4aa',pixels_above_lines=5,pixels_below_lines=5)
         self.scroll = Gtk.ScrolledWindow(child=self.output,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
         pane.append(self.scroll)
         self.follow = True
@@ -648,6 +675,8 @@ class LiveView(Gtk.Box):
         self.pill_text = Gtk.Label(xalign=0,margin_end=3)
         self.pill_text.add_css_class('shimmer')
         pill.append(self.pill_text)
+        self.waveform = fx.Waveform(self.brand.provider)
+        pill.append(self.waveform)
         self.pill_meta = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END,margin_end=3)
         self.pill_meta.add_css_class('pill-meta')
         pill.append(self.pill_meta)
@@ -669,6 +698,8 @@ class LiveView(Gtk.Box):
         self.slash_box.add_css_class('slash-menu')
         self.slash_key = None
         self.current_slash = None
+        self.slash_grace = None
+        self.slash_retry = None
         # Queued follow-up messages waiting for the current turn.
         self.queue_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,visible=False)
         self.queue_box.add_css_class('queue-strip')
@@ -701,16 +732,11 @@ class LiveView(Gtk.Box):
         line.append(self.editor_scroll)
         self.apply_font()
         bottom.append(line)
-        self.mic = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,
-                              tooltip_text='Hold to dictate locally · release to add to your draft')
-        self.mic.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'mic.svg')))
+        self.mic = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER)
         self.mic.add_css_class('flat')
         self.mic.add_css_class('mic')
-        press = Gtk.GestureClick(button=1)
-        press.connect('pressed',self.voice.button_down)
-        press.connect('released',self.voice.button_up)
-        press.connect('cancel',lambda *_: self.voice.release(cancel=True))
-        self.mic.add_controller(press)
+        self.mic.connect('clicked',self.voice.toggle)
+        self.mic_state = ''
         line.append(self.mic)
         self.stop_btn = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,visible=False,
                                    tooltip_text='Stop task  Esc')
@@ -793,53 +819,66 @@ class LiveView(Gtk.Box):
         key = (parsed.signature,parsed.selected_index)
         if key==self.slash_key:
             return
-        if self.slash_key and parsed.signature==self.slash_key[0] and parsed.items:
-            self.slash_key = key
-            for idx,b in enumerate(self.slash_listing):
-                if idx==parsed.selected_index:
-                    b.add_css_class('selected')
-                    a = b.get_allocation()
-                    self.slash_scroll.get_vadjustment().clamp_page(a.y,a.y+a.height)
-                else:
-                    b.remove_css_class('selected')
-            return
         self.slash_key = key
-        while child := self.slash_box.get_first_child():
-            self.slash_box.remove(child)
+        if not hasattr(self,'slash_listing'):
+            self.slash_query = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END)
+            self.slash_query.add_css_class('slash-query')
+            self.slash_box.append(self.slash_query)
+            self.slash_listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
+            self.slash_scroll = Gtk.ScrolledWindow(child=self.slash_listing,propagate_natural_height=True,
+                    max_content_height=256,hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.slash_box.append(self.slash_scroll)
+            self.window.reveal_choice(self.slash_scroll,self.slash_listing)
+            hint = Gtk.Label(label='↑ ↓  choose     Tab  complete     Enter  run     Esc  cancel',xalign=0,
+                             ellipsize=Pango.EllipsizeMode.END)
+            hint.add_css_class('hint')
+            self.slash_box.append(hint)
         marker = {'claude':'❯','codex':'›'}.get(self.brand.provider,'>')
-        qbar = Gtk.Label(label=f'{marker}  {parsed.query}',xalign=0,ellipsize=Pango.EllipsizeMode.END)
-        qbar.add_css_class('slash-query')
-        self.slash_box.append(qbar)
-        if parsed.items:
-            listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
-            for idx,item in enumerate(parsed.items):
+        self.slash_query.set_text(f'{marker}  {parsed.query}')
+        # A moving CLI completion window may replace all its rows on each
+        # keystroke. Reuse the same viewport and buttons across repaints.
+        listing = self.slash_listing
+        buttons = list(listing)
+        for idx,item in enumerate(parsed.items):
+            if idx>=len(buttons):
                 b = Gtk.Button(focus_on_click=False)
                 b.add_css_class('flat')
                 b.add_css_class('slash-item')
-                if item.selected:
-                    b.add_css_class('selected')
                 row = Gtk.Box(spacing=12)
-                cmd = Gtk.Label(label=item.command,xalign=0)
-                cmd.add_css_class('slash-cmd')
-                row.append(cmd)
-                if item.description:
-                    desc = Gtk.Label(label=item.description,xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
-                    desc.add_css_class('slash-desc')
-                    row.append(desc)
+                b.cmd = Gtk.Label(xalign=0,max_width_chars=35,ellipsize=Pango.EllipsizeMode.END)
+                b.cmd.add_css_class('slash-cmd')
+                b.desc = Gtk.Label(xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
+                b.desc.add_css_class('slash-desc')
+                row.append(b.cmd)
+                row.append(b.desc)
                 b.set_child(row)
-                b.connect('clicked',lambda *_,target=idx,sig=parsed.signature: self.window.choose_slash(self.session,target,sig))
+                b.connect('clicked',lambda button,target=idx: self.window.choose_slash(
+                    self.session,target,button.signature))
                 listing.append(b)
-            scroll = Gtk.ScrolledWindow(child=listing,propagate_natural_height=True,max_content_height=260,
-                                        hscrollbar_policy=Gtk.PolicyType.NEVER)
-            self.slash_listing,self.slash_scroll = listing,scroll
-            self.slash_box.append(scroll)
-            self.window.reveal_choice(scroll,listing)
-        hint = Gtk.Label(label='↑ ↓  choose     Tab  complete     Enter  run     Esc  cancel',xalign=0)
-        hint.add_css_class('hint')
-        self.slash_box.append(hint)
+            else:
+                b = buttons[idx]
+            b.signature = parsed.signature
+            b.cmd.set_text(item.command)
+            b.desc.set_text(item.description)
+            b.set_tooltip_text(item.description or item.command)
+            if item.selected:
+                b.add_css_class('selected')
+            else:
+                b.remove_css_class('selected')
+        for b in buttons[len(parsed.items):]:
+            listing.remove(b)
+        self.slash_scroll.set_visible(bool(parsed.items))
+        self.slash_scroll.reveal_selected()
+
+    def retry_slash(self):
+        self.slash_retry = None
+        self.changed()
+        return False
 
     def show_panel(self,mode,screen,cursor):
         was_following = self.follow
+        if mode and self.voice.recording:
+            self.voice.stop()
         self.session.direct = mode
         self.bottom.set_visible(not mode)
         menu = approvals.parse(screen) if mode=='choice' else None
@@ -909,11 +948,14 @@ class LiveView(Gtk.Box):
 
     def stop(self):
         self.running = False
+        if self.slash_retry:
+            GLib.source_remove(self.slash_retry)
+            self.slash_retry = None
         if self.pin_tick is not None:
             self.remove_tick_callback(self.pin_tick)
             self.pin_tick = None
         self.attachments.stop()
-        self.voice.release()
+        self.voice.stop()
         if self.shimmer_tick is not None:
             self.pill_text.remove_tick_callback(self.shimmer_tick)
             self.shimmer_tick = None
@@ -956,14 +998,15 @@ class LiveView(Gtk.Box):
         working = state=='working'
         animate = self.session.animate and self.get_settings().get_property('gtk-enable-animations')
         self.symbol.set_text(self.brand.mark)
-        self.pill_loader.set_visible(animate)
+        self.pill_loader.set_visible(animate and not self.voice.recording)
+        self.waveform.set_visible(self.voice.recording)
         self.started_work = (self.started_work or now) if working else 0
         voice = self.voice.state
-        pill = (working or self.sending or voice) and state not in ('approval','failed')
+        pill = voice or (working or self.sending) and state not in ('approval','failed')
         pill = bool(pill) and not self.session.direct
         self.pill.set_shown(pill,animate)
         if voice=='listening':
-            words,meta = 'Listening','release to transcribe'
+            words,meta = 'Listening',self.voice.status()
         elif voice=='transcribing':
             words,meta = 'Transcribing',''
         elif self.sending:
@@ -990,10 +1033,19 @@ class LiveView(Gtk.Box):
         elif not (pill and animate) and self.shimmer_tick is not None:
             self.pill_text.remove_tick_callback(self.shimmer_tick)
             self.shimmer_tick = None
-        if voice:
-            self.mic.add_css_class('recording')
-        else:
-            self.mic.remove_css_class('recording')
+        if voice!=self.mic_state:
+            self.mic_state = voice
+            recording = self.voice.recording
+            if recording:
+                self.waveform.set_levels(())
+                self.mic.add_css_class('recording')
+            else:
+                self.mic.remove_css_class('recording')
+            icon = 'stop.svg' if recording else 'mic.svg'
+            self.mic.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/icon)))
+            self.mic.set_tooltip_text('Stop and transcribe  Ctrl Shift D' if recording else
+                                      'Dictate locally  Ctrl Shift D')
+        self.mic.set_sensitive(not self.sending and voice!='transcribing')
         # The pill is the only place for live status, tokens and elapsed time.
         self.status.set_text({'failed':'Failed','waiting':'Waiting for input',
                               'completed':'Completed'}.get(state,''))
@@ -1069,10 +1121,28 @@ class LiveView(Gtk.Box):
         screen,cursor = self.window.visible_text(),self.session.cursor_line()
         mode = self.session.direct
         detected_menu = approvals.parse(screen)
-        if mode=='slash' and approvals.parse_slash(screen,cursor) and not detected_menu:
-            pass
+        if mode=='slash':
+            screen,cursor = prompt_frame(screen,cursor)
+        palette = approvals.parse_slash(screen,cursor) if mode=='slash' else None
+        if mode=='slash' and not palette and not detected_menu and not agy_prompt.needs_terminal(screen):
+            # Start the grace period on the missing frame, even if the user
+            # paused for a long time before pressing the next arrow.
+            now = GLib.get_monotonic_time()
+            if self.slash_grace is None:
+                self.slash_grace = now+220000
+            if now<self.slash_grace:
+                if not self.slash_retry:
+                    self.slash_retry = GLib.timeout_add((self.slash_grace-now)//1000+1,self.retry_slash)
+                return False
+        if self.slash_retry:
+            GLib.source_remove(self.slash_retry)
+            self.slash_retry = None
+        if palette and (palette.items or not detected_menu):
+            self.slash_grace = None
         elif detected_menu is not None or agy_prompt.needs_terminal(screen):
             mode = 'choice'
+        elif mode=='slash':
+            mode = None if prompt_is_empty(screen,cursor,self.brand) else 'input'
         elif mode=='choice' and prompt_is_empty(screen,cursor,self.brand):
             mode = None
         elif self.session.state=='approval' and not prompt_is_empty(screen,cursor,self.brand):
@@ -1084,7 +1154,10 @@ class LiveView(Gtk.Box):
             widget = self.show_panel(mode,screen,cursor)
             if mode and not isinstance(widget,approvals.Menu):
                 if isinstance(widget,approvals.SlashMenu):
-                    # Keep conversation visible above the slash command palette.
+                    # Completion lists temporarily push transcript lines off
+                    # the PTY. Preserve the last stable transcript and scroll.
+                    if self.last:
+                        return False
                     screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
                 elif mode=='input':
                     field = input_field(screen,cursor)
@@ -1424,7 +1497,9 @@ class LiveView(Gtk.Box):
 
     def apply_font(self):
         family = ('sans-serif','monospace','serif')[self.session.read_family]
-        self.editor_scroll.set_min_content_height(max(44,self.session.read_size*2+18))
+        size = self.session.read_size
+        self.meta_tag.props.scale = max(10,round(size*.86))/size
+        self.editor_scroll.set_min_content_height(max(44,size*2+18))
         self.size_label.set_text(f'{self.session.read_size} px')
         self.font.load_from_string(f'textview {{font-family: {family}; font-size: {self.session.read_size}px;}}')
 

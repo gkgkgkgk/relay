@@ -29,7 +29,7 @@ from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.14.1'
+VERSION = '0.15.0'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -580,8 +580,8 @@ class Project(Gtk.ApplicationWindow):
             self.new()
 
     def focus_changed(self,*_):
-        if not self.is_active() and self.composer and self.composer.voice.holding:
-            self.composer.voice.release()
+        if not self.is_active() and self.composer and self.composer.voice.recording:
+            self.composer.voice.stop()
         if self.is_active():
             self.app.clear_ids()
             if self.active and self.active.unread:
@@ -594,8 +594,6 @@ class Project(Gtk.ApplicationWindow):
     def released(self,controller,key,*_):
         if key in (Gdk.KEY_Alt_L,Gdk.KEY_Alt_R):
             self.app.clear_ids()
-        if key==Gdk.KEY_space and self.composer and self.composer.voice.holding and self.composer.voice.keyboard:
-            self.composer.voice.release()
 
     def key(self, controller, key, code, mods):
         ctrl = mods & Gdk.ModifierType.CONTROL_MASK
@@ -679,25 +677,26 @@ class Project(Gtk.ApplicationWindow):
                             Gdk.KEY_Escape: approvals.ESC,
                         }
                         if key in direct_map:
-                            self.active.term.feed_child(direct_map[key])
+                            if key==Gdk.KEY_Escape:
+                                self.dismiss_commands()
+                            else:
+                                if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter):
+                                    self.composer.slash_grace = 0
+                                self.active.term.feed_child(direct_map[key])
                             return True
                 if not self.active.term.has_focus() and controller:
                     return controller.forward(self.active.term)
                 return False
-            if (not ctrl and k=='space' and self.composer.editor.has_focus() and
-                    (self.composer.voice.holding or not self.active.draft.get_char_count()
-                     and not self.active.dropped and self.composer.brand.provider=='claude'
-                     and interface.claude_voice() and self.composer.voice.available())):
-                # Hold Space on an empty draft to dictate, as in the native CLI.
-                if self.composer.voice.hold(from_key=True):
-                    return True
+            if ctrl and shift and k in ('D','d'):
+                self.composer.voice.toggle()
+                return True
             if (not ctrl and not shift and not (mods & Gdk.ModifierType.ALT_MASK)
                     and key in (Gdk.KEY_Up,Gdk.KEY_Down) and self.composer.editor.has_focus()):
                 if self.navigate_history(key==Gdk.KEY_Up):
                     return True
             if (not ctrl and not shift and k=='slash' and self.composer.editor.has_focus()
                     and not self.active.draft.get_char_count() and not self.active.dropped
-                    and not self.composer.sending and self.open_commands()):
+                    and not self.composer.sending and not self.composer.voice.state and self.open_commands()):
                 return True
             if not ctrl and k in ('Page_Up','Page_Down'):
                 self.composer.page(k=='Page_Down')
@@ -705,8 +704,8 @@ class Project(Gtk.ApplicationWindow):
             if self.composer.appearance.get_active():
                 return False
             if key==Gdk.KEY_Escape:
-                if self.composer.voice.holding:
-                    self.composer.voice.release(cancel=True)
+                if self.composer.voice.recording:
+                    self.composer.voice.stop(cancel=True)
                 elif self.active.state=='working':
                     self.stop_live()
                 else:
@@ -1036,6 +1035,7 @@ class Project(Gtk.ApplicationWindow):
                     a = row.get_allocation()
                     scroll.get_vadjustment().clamp_page(a.y,a.y+a.height)
             return False
+        scroll.reveal_selected = reveal
         scroll.connect('map',lambda *_: GLib.idle_add(reveal))
         scroll.get_vadjustment().connect('changed',reveal)
 
@@ -1068,14 +1068,22 @@ class Project(Gtk.ApplicationWindow):
                 return stop('Could not verify the highlighted option.')
             if slash:
                 s.capture_colors()
-                menu = approvals.parse_slash(s.screen(),s.cursor_line(),s.live_bg,s.live_colors)
+                screen,cursor = interface.prompt_frame(s.screen(),s.cursor_line())
+                menu = approvals.parse_slash(screen,cursor,s.live_bg,s.live_colors)
             else:
                 menu = approvals.parse(s.screen())
-            if not menu or menu.signature!=signature:
+            if not menu or (not slash and menu.signature!=signature):
                 return stop('That prompt changed. Check it again.')
+            destination = target
             if slash:
+                if menu.query!=signature[0] or not 0<=target<len(signature[1]):
+                    return stop('That command list changed.')
+                matches = [i for i,item in enumerate(menu.signature[1]) if item==signature[1][target]]
+                if len(matches)!=1:
+                    return stop('That command changed. Select it again.')
+                destination = matches[0]
                 selected = menu.selected_index
-                if selected is None or not 0<=target<len(menu.items):
+                if selected is None:
                     return stop('Use the arrow keys and Enter to choose in this CLI.')
             else:
                 if not menu.selected or not any(o.number==target for o in menu.options):
@@ -1083,11 +1091,12 @@ class Project(Gtk.ApplicationWindow):
                 selected = menu.selected.number
                 if s.confirmed==signature:
                     return stop()
-            if selected==previous:
+            observed = menu.items[selected].command if slash else selected
+            if observed==previous:
                 return True
-            if selected!=target:
-                previous = selected
-                s.term.feed_child(approvals.DOWN if target>selected else approvals.UP)
+            if selected!=destination:
+                previous = observed
+                s.term.feed_child(approvals.DOWN if destination>selected else approvals.UP)
                 return True
             if not slash and menu.kind=='approval':
                 s.confirmed = signature
@@ -1096,6 +1105,8 @@ class Project(Gtk.ApplicationWindow):
                         s.confirmed = None
                     return False
                 GLib.timeout_add(1200,unlock)
+            if slash and self.composer and self.composer.session is s:
+                self.composer.slash_grace = 0
             s.term.feed_child(approvals.SPACE if toggle else approvals.ENTER)
             GLib.timeout_add(180,lambda: self.app.poll() and False)
             return stop()
@@ -2073,9 +2084,26 @@ class Project(Gtk.ApplicationWindow):
         screen = self.visible_text()
         if not interface.prompt_is_empty(screen,s.cursor_line(),s.brand):
             return False
+        self.composer.slash_grace = GLib.get_monotonic_time()+600000
         self.composer.show_panel('slash','› /',(3,'› /'))
         s.term.feed_child(b'/')
         return True
+
+    def dismiss_commands(self):
+        # Escape closes the CLI popup but leaves its query behind on both
+        # Claude and Codex. Clear only a verified command prefix at the caret.
+        s = self.active
+        screen,cursor = interface.prompt_frame(s.screen(),s.cursor_line())
+        menu = self.composer.current_slash
+        query = menu.query if menu else ''
+        if (query and len(query)<=64 and query.isascii()
+                and all(c.isalnum() or c in '/-_.' for c in query)
+                and cursor[0]==len(query)+2 and cursor[1].strip()[:1] in ('❯','›','>')
+                and cursor[1].strip()[1:].strip()==query):
+            s.term.feed_child(b'\x7f'*len(query))
+        else:
+            s.term.feed_child(approvals.ESC)
+        self.composer.slash_grace = 0
 
     def navigate_history(self,up):
         s = self.active
@@ -2289,8 +2317,8 @@ class Project(Gtk.ApplicationWindow):
                 if interface.echoed(screen,cursor,value,allow_chip=False):
                     finish(True)
                 else:
-                    view.show_panel('input',screen,cursor)
-                    self.notice('Existing agent input is active. Your draft is saved.')
+                    view.editor.grab_focus()
+                    self.notice('Draft saved. Ctrl Enter reviews the CLI input.')
             return
         session.sending = True
         if from_queue is not None:
@@ -2331,6 +2359,16 @@ class Project(Gtk.ApplicationWindow):
             name = None
         if not s.brand or name!=s.brand.name or self.composer.brand!=s.brand:
             self.notice('Agent changed. Your draft was kept.')
+            return
+        screen,cursor = s.screen(),s.cursor_line()
+        if not interface.prompt_is_empty(screen,cursor,s.brand):
+            # Review existing input without appending a second copy of a
+            # partial paste or combining it with the editor's unsent draft.
+            if interface.input_field(screen,cursor) and not approvals.parse(screen):
+                self.composer.show_panel('input',screen,cursor)
+                self.notice('Reviewing CLI input. Your separate draft is saved.')
+            else:
+                self.notice('Waiting for the agent prompt. Your draft is saved.')
             return
         s.image_refs = (s.image_refs+list(s.dropped))[-50:]
         self.composer.attachments.clear()
@@ -2462,7 +2500,7 @@ class Project(Gtk.ApplicationWindow):
         panel.append(label('Ctrl Enter     Run selection or review draft in terminal'))
         panel.append(label('Ctrl Tab  /  Ctrl Shift Tab     Cycle terminals'))
         panel.append(label('Ctrl +  /  −  /  0     Zoom in, out, reset'))
-        panel.append(label('Hold Space     Dictate to Claude from an empty draft'))
+        panel.append(label('Ctrl Shift D     Start or stop local dictation'))
         panel.append(label(f'Relay {VERSION}','version'))
         d.present()
 
@@ -2499,7 +2537,14 @@ class Relay(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
-        Gtk.Settings.get_default().set_property('gtk-interface-color-scheme', Gtk.InterfaceColorScheme.DARK)
+        settings = Gtk.Settings.get_default()
+        settings.set_property('gtk-interface-color-scheme', Gtk.InterfaceColorScheme.DARK)
+        # Whole-pixel cap heights keep the top strokes of small monospace
+        # glyphs intact. These settings are local to this GTK application.
+        settings.set_property('gtk-font-rendering',Gtk.FontRendering.MANUAL)
+        settings.set_property('gtk-hint-font-metrics',True)
+        settings.set_property('gtk-xft-hinting',1)
+        settings.set_property('gtk-xft-hintstyle','hintfull')
         css = Gtk.CssProvider()
         css.load_from_path(str(ROOT/'style.css'))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,

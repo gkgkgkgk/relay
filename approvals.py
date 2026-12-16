@@ -288,8 +288,7 @@ def parse_slash(screen, cursor=None, bg_lines=None, colors=None):
         row = next((i for i in range(len(lines) - 1, -1, -1)
                     if lines[i].strip() == target and _PROMPT_LINE.match(lines[i])), None)
     if row is None:
-        # Fallback: find the bottom-most prompt line starting with `/`.
-        for i in range(len(lines) - 1, max(-1, len(lines) - 20), -1):
+        for i in range(len(lines) - 1, -1, -1):
             if _PROMPT_LINE.match(lines[i]):
                 row = i
                 break
@@ -299,52 +298,48 @@ def parse_slash(screen, cursor=None, bg_lines=None, colors=None):
     if not query.startswith('/'):
         return None
 
+    # Scan outwards for the active block, then decode top to bottom so
+    # wrapped descriptions belong to their command in either orientation.
     def collect(indices):
-        items = []
-        first_idx = None
-        styles = []
+        matches = []
         for i in indices:
-            raw_line = _clean(lines[i])
-            if not raw_line.strip():
-                if items:
+            line = _clean(lines[i])
+            match = _SLASH_ROW.match(line)
+            if match:
+                matches.append((i,match))
+            elif _CHROME.match(line) or _NAV_HINT.search(line):
+                if matches:
                     break
-                continue
-            if _CHROME.match(raw_line) or _NAV_HINT.search(raw_line):
-                if items:
-                    break
-                continue
-            m = _SLASH_ROW.match(raw_line)
-            if m:
-                mark = m[1] or m[4]
-                cmd = m[2] or m[5]
-                desc = (m[3] or '').strip()
-                key = raw_line.strip()
-                sel = bool(mark) or bool(bg_lines and key in bg_lines)
-                items.append(SlashItem(cmd, desc, sel))
-                styles.append((colors or {}).get(key))
-                if first_idx is None:
-                    first_idx = i
-            elif items and raw_line.startswith('   '):
-                # Wrapped description continuation.
-                prev = items[-1]
-                items[-1] = SlashItem(prev.command, (prev.description + ' ' + raw_line.strip()).strip(), prev.selected)
-            elif items:
+            elif not line.startswith('   '):
                 break
-        # Some TUIs indicate selection with one unique foreground color.
-        if not any(item.selected for item in items) and sum(bool(c) for c in styles)==1 and len(items)>1:
-            idx = next(k for k,c in enumerate(styles) if c)
-            item = items[idx]
-            items[idx] = SlashItem(item.command,item.description,True)
-        return items, first_idx
+        matches.sort(key=lambda pair:pair[0])
+        items,styles = [],[]
+        for i,m in matches:
+            key = _clean(lines[i]).strip()
+            command = m[2] or m[5]
+            desc = (m[3] or '').strip()
+            for nxt in range(i+1,len(lines)):
+                line = _clean(lines[nxt])
+                if (not line.startswith('   ') or _SLASH_ROW.match(line) or _CHROME.match(line)
+                        or _NAV_HINT.search(line) or len(line)-len(line.lstrip())>len(lines[i])-len(lines[i].lstrip())+48):
+                    break
+                desc = (desc+' '+line.strip()).strip()
+            selected = bool(m[1] or m[4])
+            items.append(SlashItem(command,desc,selected))
+            styles.append((bool(bg_lines and key in bg_lines), (colors or {}).get(key)))
+        if items and not any(item.selected for item in items):
+            for indices in ([i for i,(bg,fg) in enumerate(styles) if bg],
+                            [i for i,(bg,fg) in enumerate(styles) if fg]):
+                if len(indices)==1 and (len(items)>1 or styles[indices[0]][0]):
+                    idx = indices[0]
+                    item = items[idx]
+                    items[idx] = SlashItem(item.command,item.description,True)
+                    break
+        return items, min(row,matches[0][0]) if matches else row
 
-    # Check BELOW the prompt first (Claude Code & Antigravity), then ABOVE (Codex).
-    below, b_start = collect(range(row + 1, min(len(lines), row + 18)))
-    if below:
-        items, start = below, row
-    else:
-        above_rev, _ = collect(range(row - 1, max(-1, row - 18), -1))
-        items = list(reversed(above_rev))
-        start = row - len(items)
+    items,start = collect(range(row+1,len(lines)))
+    if not items:
+        items,start = collect(range(row-1,-1,-1))
     if not items:
         return SlashMenu(query, (), row)
     # Highlight and background can briefly disagree during a repaint.

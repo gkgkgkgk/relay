@@ -1,5 +1,7 @@
-"""Offline, hold-to-talk dictation. No terminal input or network access."""
+"""Toggle local dictation. Meter and transcription use the same PCM stream."""
 import array
+from collections import deque
+import math
 import os
 from pathlib import Path
 import re
@@ -7,13 +9,25 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import wave
 
 from gi.repository import GLib
 
+RATE = 16000
+MAX_SECONDS = 120
+
+
+def level(pcm):
+    """Logarithmic RMS, with silence at zero and headroom for quiet mics."""
+    samples = array.array('h',pcm)
+    if not samples:
+        return 0.
+    rms = math.sqrt(sum(x*x for x in samples)/len(samples))
+    return min(1.,max(0.,20*math.log10(max(1,rms)/12)/57))
+
 
 def transcribe(path):
-    # Don't let the model hallucinate text on an empty input or a silent mic.
     with wave.open(str(path),'rb') as audio:
         samples = array.array('h',audio.readframes(audio.getnframes()))
         if len(samples)<audio.getframerate()//4 or max(map(abs,samples),default=0)<90:
@@ -28,101 +42,139 @@ def transcribe(path):
 class Voice:
     def __init__(self,view):
         self.view = view
-        self.state = None
-        self.holding = False
-        self.limit = None
-        self.proc = None
-        self.keyboard = False
+        self.state = self.proc = self.timer = None
+        self.levels = deque(maxlen=36)
+        self.started = self.last_audio = self.last_signal = 0.
+        self.cancelled = False
 
-    def available(self):
-        return bool(os.getenv('RELAY_VOICE_MODEL') and not self.view.sending
-                    and not self.state and not self.view.session.direct)
+    @property
+    def recording(self):
+        return self.state=='listening'
 
-    def button_down(self,*_):
-        if not self.hold():
-            self.view.window.notice('Local dictation unavailable. Check the voice runtime and audio input.')
+    def toggle(self,*_):
+        if self.recording:
+            self.stop()
+        elif not self.state:
+            self.start()
 
-    def button_up(self,*_):
-        if not self.keyboard:
-            self.release()
-
-    def hold(self,from_key=False):
-        if self.holding:
-            return True
-        if not self.available():
-            return False
-        root = self.view.window.app.runtime.name
-        with tempfile.NamedTemporaryFile(dir=root,suffix='.wav',delete=False) as f:
-            path = Path(f.name)
+    def start(self):
+        view = self.view
+        if self.state or view.sending or view.session.direct:
+            return
+        if not Path(os.getenv('RELAY_VOICE_MODEL','')).is_file():
+            view.window.notice('Speech model missing. Rebuild the Relay runtime.')
+            return
         try:
-            proc = subprocess.Popen([os.getenv('RELAY_RECORDER','pw-record'),'--rate=16000',
-                '--channels=1','--format=s16',str(path)],stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen([os.getenv('RELAY_RECORDER','pw-record'),'--raw',
+                '--rate=16000','--channels=1','--format=s16','--latency=50ms','-'],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         except OSError:
-            path.unlink(missing_ok=True)
-            return False
-        self.path,self.proc = path,proc
-        self.state,self.holding,self.keyboard = 'listening',True,from_key
-        self.started = GLib.get_monotonic_time()
-        self.limit = GLib.timeout_add(150,self.monitor)
-        self.view.indicator()
-        return True
+            view.window.notice('Unable to start the PipeWire recorder.')
+            return
+        self.proc = proc
+        self.cancelled = False
+        self.levels.clear()
+        self.state = 'listening'
+        self.started = time.monotonic()
+        self.last_signal = self.last_audio = 0.
+        self.timer = GLib.timeout_add(40,self.monitor)
+        threading.Thread(target=self.capture,args=(proc,view.window.app.runtime.name),daemon=True).start()
+        view.indicator()
+        view.editor.grab_focus()
 
     def monitor(self):
-        if self.proc.poll() is not None or GLib.get_monotonic_time()-self.started>=120_000_000:
-            self.limit = None
-            self.release()
+        now = time.monotonic()
+        if not self.recording:
+            self.timer = None
             return False
+        if now-self.started>=MAX_SECONDS or now-(self.last_audio or self.started)>5:
+            self.timer = None
+            self.stop()
+            return False
+        self.view.waveform.set_levels(tuple(self.levels) if now-self.last_audio<.3 else ())
         return True
 
-    def release(self,cancel=False):
-        if not self.holding:
+    def status(self):
+        now = time.monotonic()
+        seconds = int(now-self.started)
+        hint = 'No signal' if seconds>=2 and now-self.last_signal>1.5 else 'Esc cancels'
+        return f'{seconds//60}:{seconds%60:02d}  ·  {hint}'
+
+    def stop(self,cancel=False):
+        if not self.recording:
             return
-        if self.limit:
-            GLib.source_remove(self.limit)
-            self.limit = None
-        self.holding = False
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        self.cancelled = cancel
         self.state = 'transcribing'
-        proc,path = self.proc,self.path
+        proc = self.proc
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
+            def watchdog():
+                if proc.poll() is None:
+                    proc.kill()
+                return False
+            GLib.timeout_add(1500,watchdog)
         if self.view.running:
             self.view.indicator()
-        def worker():
-            text = message = ''
-            try:
-                try:
-                    status = proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                    raise
-                if not cancel:
-                    # pw-record exits 1 on SIGINT even after finalizing a valid WAV.
-                    if status and path.stat().st_size<=44:
-                        message = 'Could not record. Check your PipeWire microphone.'
-                    else:
-                        text = transcribe(path)
-                        if not text:
-                            message = 'No speech detected. Hold the mic while speaking.'
-            except (KeyError,OSError,EOFError,wave.Error,subprocess.SubprocessError):
-                message = 'Dictation failed. Check the microphone and local speech model.'
-            finally:
-                path.unlink(missing_ok=True)
-                GLib.idle_add(self.finish,text,message)
-        threading.Thread(target=worker,daemon=True).start()
+
+    def capture(self,proc,root):
+        pcm = bytearray()
+        text = message = ''
+        try:
+            with proc.stdout as stream:
+                while len(pcm)<RATE*2*MAX_SECONDS:
+                    chunk = stream.read1(1600)
+                    if not chunk:
+                        break
+                    pcm.extend(chunk)
+                    value = level(chunk[:len(chunk)//2*2])
+                    self.levels.append(value)
+                    self.last_audio = time.monotonic()
+                    if value>.06:
+                        self.last_signal = self.last_audio
+            if proc.poll() is None and len(pcm)>=RATE*2*MAX_SECONDS:
+                proc.terminate()
+            proc.wait(timeout=2)
+            GLib.idle_add(self.stop)
+            if not self.cancelled:
+                if not pcm:
+                    message = 'No microphone stream. Check the default PipeWire input.'
+                elif not self.last_signal:
+                    message = 'No signal. Check microphone mute and input volume.'
+                else:
+                    # Close the WAV header before passing the file to Whisper.
+                    with tempfile.NamedTemporaryFile(dir=root,suffix='.wav') as f:
+                        with wave.open(f,'wb') as wav:
+                            wav.setparams((1,2,RATE,0,'NONE',''))
+                            wav.writeframes(pcm[:len(pcm)//2*2])
+                        f.flush()
+                        text = transcribe(f.name)
+                    if not text:
+                        message = 'No speech detected. Try recording again.'
+        except (KeyError,OSError,EOFError,wave.Error,subprocess.SubprocessError):
+            message = 'Dictation failed. Check the input device and speech model.'
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            GLib.idle_add(self.finish,text,message)
 
     def finish(self,text,message):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
         self.state = self.proc = None
         session = self.view.session
         if session not in self.view.window.sessions:
             return False
-        if text:
+        if text and not self.cancelled:
             buf = session.draft
             existing = buf.get_text(*buf.get_bounds(),True)
             buf.insert(buf.get_end_iter(),(' ' if existing and not existing[-1].isspace() else '')+text)
         if self.view.running:
-            if message:
+            if message and not self.cancelled:
                 self.view.window.notice(message)
             self.view.indicator()
         return False
