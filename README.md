@@ -26,6 +26,7 @@ Hold Ctrl and Shift for these shortcuts.
 | P | Preview a local file |
 | F | Search scrollback |
 | C / V | Copy, paste |
+| D | Start or stop dictation in an agent view |
 | H | Shortcut reference |
 
 Ctrl Space opens the project switcher. Search by project, path, name, process or state. Enter expands a project and selects its active tab, or the first matching tab when searching. Press Enter again to open it, or move with the arrow keys. With the search empty, Left collapses the group and Right expands it. Ctrl Tab and Ctrl Shift Tab cycle tabs. Ctrl plus, minus and zero control zoom. Escape dismisses previews and the switcher. Use arrow keys and Enter to choose a result.
@@ -39,7 +40,7 @@ Live renders basic Markdown, unified diffs and up to ten local images inside the
 ### Reading and replying
 
 - **Thinking pill** shows the CLI's current activity verb, time and token count when available. Relay removes recognized spinner rows from the displayed transcript. Each harness has a distinct animated ring and working-tab highlight. Only a successful prompt submission pulses the input border. A dot marks unread output when work settles outside the focused tab. Requests for intervention go to Attention.
-- **Enter** sends a draft after Relay verifies the foreground agent, an empty prompt and the echoed text or paste indicator. **Shift Enter** adds a line. If Relay cannot verify a paste, check the input before pressing Enter again. **Ctrl Enter** with a draft transfers it for manual review. With an empty draft it opens command and file actions. **Up / Down** recall sent prompts and restore an unfinished draft.
+- **Enter** sends a draft after Relay verifies the foreground agent, an empty prompt and the echoed text or paste indicator. **Shift Enter** adds a line. If Relay cannot verify a paste, check the input before pressing Enter again. **Ctrl Enter** transfers your draft to an empty CLI prompt for manual review. If the CLI already has text, it opens that input for review and keeps your Relay draft separate. With an empty draft it opens command and file actions. **Up / Down** recall sent prompts and restore an unfinished draft.
 - **Queue** a follow-up by pressing Enter during work. Cancel with ×. Queued messages stay with their session and can send while another tab is active. **Escape** or the stop icon interrupts work and pauses the queue. A second stop within 2.5 seconds sends Ctrl C if still working. Resume with the play button.
 - **Scroll** up to pause following output. Return to the bottom to follow again. Page Up and Page Down also work from the composer. Relay keeps up to 50,000 displaced lines per session when screens overlap. Full redraws and resizes can obscure intermediate lines.
 - **Voice** works in all three agent views. Click the mic or press **Ctrl Shift D** to start. The waveform shows live microphone levels. Click the red stop icon or press the shortcut again to append the transcript to your draft. **Escape** discards the recording. Ordinary spaces stay in the editor. Recording stops on focus loss or after two minutes. The Nix runtime includes PipeWire, whisper.cpp and the English tiny model. Set `RELAY_VOICE_MODEL` to use another compatible local model. Audio stays local and temporary recordings are deleted after processing.
