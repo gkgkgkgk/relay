@@ -246,7 +246,7 @@ def _parse_unnumbered(lines, raw, tail, offset):
             i += 1
         else:
             break
-    if len(rows) < 2:
+    if len(rows) < 2 or any(re.match(r'^\s*[❯›>]($|\s)',l) for l in tail[rows[-1][0]+1:]):
         return None
     parsed_opts = []
     for idx, (_, raw_label, sel) in enumerate(rows, 1):

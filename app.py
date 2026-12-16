@@ -29,7 +29,7 @@ from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.15.0'
+VERSION = '0.15.1'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -106,6 +106,7 @@ class Session:
         self.glide = CursorGlide(t,enabled=lambda: not self.argv and
                                  self.name in ('bash','zsh','sh','fish','dash','nu','ksh'))
         self.draft = Gtk.TextBuffer()
+        self.dictation = None
         self.dropped = {}
         self.image_refs = []
         self.read_size = 15

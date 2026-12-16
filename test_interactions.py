@@ -47,6 +47,21 @@ class InteractionTests(unittest.TestCase):
 
     def test_stale_approval_above_prompt_is_inert(self):
         self.assertIsNone(approvals.parse('Proceed?\n› 1. Yes\n  2. No\n› '))
+        from activity import infer
+        old = 'Do you want to proceed?\n❯ 1. Yes\n   2. No\nDone.'
+        self.assertEqual(infer(old+'\n❯ '),'unknown')
+        self.assertEqual(infer(old+'\n❯ Next step'),'unknown')
+        self.assertEqual(infer(old+'\n• Working (3s • esc to interrupt)\n❯ '),'working')
+
+    def test_bullets_with_durations_are_reply_text(self):
+        from activity import infer
+        reply = 'Results\n• Unit tests (12s)\n• Build (2m)\n› '
+        self.assertEqual(infer(reply),'unknown')
+        body,_,thinking = interface.parse_screen(reply)
+        self.assertIsNone(thinking)
+        self.assertIn('Unit tests (12s)',body)
+        self.assertIn('Build (2m)',body)
+        self.assertEqual(infer('• Working (12s)\n› '),'working')
 
     def test_slash_never_guesses_or_confirms_a_replaced_command(self):
         before = '› /\n❯ /cost  Usage\n  /model  Choose model'

@@ -72,6 +72,7 @@ class Voice:
             view.window.notice('Unable to start the PipeWire recorder.')
             return
         self.proc = proc
+        view.session.dictation = self
         self.cancelled = False
         self.levels.clear()
         self.state = 'listening'
@@ -137,7 +138,7 @@ class Voice:
             if proc.poll() is None and len(pcm)>=RATE*2*MAX_SECONDS:
                 proc.terminate()
             proc.wait(timeout=2)
-            GLib.idle_add(self.stop)
+            GLib.idle_add(self.stop,priority=GLib.PRIORITY_DEFAULT)
             if not self.cancelled:
                 if not pcm:
                     message = 'No microphone stream. Check the default PipeWire input.'
@@ -159,7 +160,7 @@ class Voice:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-            GLib.idle_add(self.finish,text,message)
+            GLib.idle_add(self.finish,text,message,priority=GLib.PRIORITY_DEFAULT)
 
     def finish(self,text,message):
         if self.timer:
@@ -167,6 +168,7 @@ class Voice:
             self.timer = None
         self.state = self.proc = None
         session = self.view.session
+        session.dictation = None
         if session not in self.view.window.sessions:
             return False
         if text and not self.cancelled:

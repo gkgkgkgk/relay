@@ -298,6 +298,29 @@ sleep 10
                     yield 180
                     assert not view.voice.state and transcribe.call_count==1
                     src.draft.set_text('')
+                    # Leave while dictating and come back during transcription.
+                    import threading
+                    gate = threading.Event()
+                    transcribe.side_effect = lambda *_: gate.wait(4) and 'Returned draft'
+                    view.mic.emit('clicked')
+                    yield 280
+                    voice = view.voice
+                    assert voice.recording and voice.last_signal
+                    w.select(w.sessions[0])
+                    w.select(src)
+                    view = w.composer
+                    try:
+                        assert view.voice is voice and voice.state=='transcribing'
+                        assert not view.mic.get_sensitive()
+                    finally:
+                        gate.set()
+                    for _ in range(50):
+                        if not voice.state:
+                            break
+                        yield 25
+                    assert src.draft.get_text(*src.draft.get_bounds(),True)=='Returned draft'
+                    assert view.mic.get_sensitive()
+                    src.draft.set_text('')
                 # An existing CLI draft must survive both Enter and explicit review.
                 src.draft.set_text('Separate draft')
                 with patch.object(src,'screen',return_value='❯ Already here'), patch.object(
@@ -317,20 +340,46 @@ sleep 10
                     view.refresh()
                     yield 100
                     assert view.buf.get_text(*view.buf.get_bounds(),True)==logo
+                    view.page(False)
+                    assert view.follow, 'Page Up on a short response blocked following'
                     screen.return_value='\n'.join('terminal line '+str(i) for i in range(100))
                     view.refresh()
                     yield 200
                     adj = view.scroll.get_vadjustment()
                     assert adj.get_upper()>adj.get_page_size()
                     assert adj.get_value()+adj.get_page_size()>=adj.get_upper()-1,(adj.get_value(),adj.get_page_size(),adj.get_upper(),view.follow)
+                    # A CLI can clear and rebuild its grid in several frames.
+                    stable = screen.return_value
+                    last,offset = view.last,adj.get_value()
+                    for incomplete in ('', '\n'.join(stable.splitlines()[:-6])):
+                        screen.return_value = incomplete
+                        view.refresh()
+                        yield 45
+                        assert view.last==last and abs(adj.get_value()-offset)<2
+                    screen.return_value = stable+'\nStreaming'
+                    view.refresh()
+                    assert view.last.endswith('Streaming')
+                    yield 200
+                    assert adj.get_value()+adj.get_page_size()>=adj.get_upper()-1
                     w.key(None,Gdk.KEY_Page_Up,0,0)
                     yield 100
                     pos = adj.get_value()
                     assert not view.follow
-                    screen.return_value+='\nnew output'
+                    stable = screen.return_value
+                    screen.return_value = ''
+                    view.refresh()
+                    yield 45
+                    assert abs(adj.get_value()-pos)<2
+                    screen.return_value = stable+'\nnew output'
                     view.refresh()
                     yield 160
                     assert abs(adj.get_value()-pos)<2,(pos,adj.get_value())
+                    w.select(w.sessions[0])
+                    w.select(src)
+                    view = w.composer
+                    yield 250
+                    adj = view.scroll.get_vadjustment()
+                    assert not view.follow and abs(adj.get_value()-pos)<2,(pos,adj.get_value())
                     w.key(None,Gdk.KEY_Page_Down,0,0)
                     w.key(None,Gdk.KEY_Page_Down,0,0)
                     assert view.follow

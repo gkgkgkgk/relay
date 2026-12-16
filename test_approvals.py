@@ -81,6 +81,25 @@ class Approvals(unittest.TestCase):
         self.assertEqual(infer('✽ Fermenting… (42s · ↓ 1.2k tokens)'), 'working')
         self.assertEqual(infer('• Working (12s • esc to interrupt)'), 'working')
 
+    def test_cancellation_hints_are_not_always_activity(self):
+        from activity import infer
+        self.assertEqual(infer(CODEX+'\n› '),'unknown')
+        self.assertEqual(infer('Select model\n❯ 1. Opus\n  2. Sonnet\nEsc to cancel'),'unknown')
+        self.assertEqual(infer('You can press Esc to cancel the menu.\n❯ '),'unknown')
+        self.assertEqual(infer('❯ what does esc to interrupt mean?'),'unknown')
+        self.assertEqual(infer('Esc to interrupt'),'working')
+        self.assertEqual(infer('ctrl+c to stop · 7s'),'working')
+
+    def test_completed_unnumbered_choices_do_not_return(self):
+        from activity import infer
+        for popup in ('Allow action?\n❯ Yes\n  No\nEsc to cancel',
+                      'Pick options\n❯ [x] One\n  [ ] Two\nEnter to confirm'):
+            self.assertIsNotNone(approvals.parse(popup))
+            for prompt in ('❯ ', '› ', '> '):
+                screen = popup+'\n'+prompt
+                self.assertIsNone(approvals.parse(screen))
+                self.assertEqual(infer(screen),'unknown')
+
     def test_unnumbered_and_multiselect_forms(self):
         unnumbered = (
             'Allow running git push?\n'

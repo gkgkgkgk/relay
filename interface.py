@@ -518,6 +518,7 @@ class Scrollback:
         self.history = []
         self.discarded = 0
         self.columns = None
+        self.position = None
 
     def capture(self,text,columns):
         lines = text.splitlines()
@@ -588,7 +589,9 @@ class LiveView(Gtk.Box):
         self.status.add_css_class('small')
         self.started_work = 0
         self.thinking_info = None
-        self.voice = Voice(self)
+        # A transcription can outlive the tab's previous set of widgets.
+        self.voice = session.dictation or Voice(self)
+        self.voice.view = self
         header.append(self.status)
         def control(text,fn):
             b = Gtk.Button(label=text,focus_on_click=False)
@@ -647,13 +650,18 @@ class LiveView(Gtk.Box):
         self.meta_tag = self.buf.create_tag('meta',foreground='#a1a4aa',pixels_above_lines=5,pixels_below_lines=5)
         self.scroll = Gtk.ScrolledWindow(child=self.output,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
         pane.append(self.scroll)
-        self.follow = True
+        self.history = session.scrollback
+        self.follow = self.history.position is None
+        self.scroll_revision = 0
         self._updating = False
         self._programmatic_scroll = False
         self.scroll_input_until = 0
         self.dragging_scrollbar = False
         adj = self.scroll.get_vadjustment()
         self.pin_tick = None
+        self.smooth_until = self.scroll_frame = 0
+        self.repaint_timer = None
+        self.repaint_deadline = None
         adj.connect('value-changed',self.scrolled)
         adj.connect('changed',self.bounds_changed)
         # A layout change (an attachment, menu, pill or font change) can move
@@ -766,7 +774,6 @@ class LiveView(Gtk.Box):
         self.sending = session.sending
         self.editor.set_editable(not self.sending)
         self.attachments.set_sensitive(not self.sending)
-        self.follow = True
         self.fade = None
         self.fresh = self.buf.create_tag('fresh',foreground='#ababab')
         self.render_queue()
@@ -947,7 +954,11 @@ class LiveView(Gtk.Box):
         return False
 
     def stop(self):
+        self.history.position = None if self.follow else self.scroll.get_vadjustment().get_value()
         self.running = False
+        if self.repaint_timer:
+            GLib.source_remove(self.repaint_timer)
+            self.repaint_timer = None
         if self.slash_retry:
             GLib.source_remove(self.slash_retry)
             self.slash_retry = None
@@ -1063,6 +1074,7 @@ class LiveView(Gtk.Box):
         if self._updating or self._programmatic_scroll:
             return
         if self.dragging_scrollbar or GLib.get_monotonic_time()<self.scroll_input_until:
+            self.scroll_revision += 1
             self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
         elif self.follow and adj.get_value()+adj.get_page_size()<adj.get_upper()-1:
             self.bounds_changed(adj)
@@ -1075,24 +1087,35 @@ class LiveView(Gtk.Box):
             if self.pin_tick is None:
                 self.pin_tick = self.add_tick_callback(self.pin_after_layout)
 
-    def pin_after_layout(self,*_):
+    def pin_after_layout(self,widget,clock):
         if self.running and self.follow and not self.dragging_scrollbar:
             self.pin_frames -= 1
-            self.output.scroll_mark_onscreen(self.end_mark)
+            adj = self.scroll.get_vadjustment()
+            now = clock.get_frame_time()
+            gap = adj.get_upper()-adj.get_page_size()-adj.get_value()
+            # Follow short bursts with a single moving target. Starting a new
+            # GTK scroll animation per token can chase stale end positions.
+            if now<self.smooth_until and 1<gap<=self.session.read_size*8:
+                dt = min(32000,now-self.scroll_frame) if self.scroll_frame else 16000
+                self.scroll_frame = now
+                self.pin_bottom(gap*math.exp(-dt/23500))
+                return True
             self.pin_bottom()
             if self.pin_frames>0:
                 return True
         self.pin_tick = None
+        self.scroll_frame = 0
         return False
 
     def wheel(self,controller,dx,dy):
-        if dy < 0:
+        adj = self.scroll.get_vadjustment()
+        self.scroll_revision += 1
+        if dy < 0 and adj.get_value()>0:
             self.follow = False
         if controller.get_unit()!=Gdk.ScrollUnit.WHEEL:
             self.scroll_input_until = GLib.get_monotonic_time()+450000
             return False
         # A physical wheel notch moves one tenth of the grid, as in VTE.
-        adj = self.scroll.get_vadjustment()
         step = max(1,self.session.term.get_row_count()//10)
         height = self.session.term.get_char_height()
         target = max(0.0,min(max(0.0,adj.get_upper()-adj.get_page_size()),adj.get_value()+dy*step*height))
@@ -1102,9 +1125,10 @@ class LiveView(Gtk.Box):
         return True
 
     def page(self,down):
-        if not down:
-            self.follow = False
         adj = self.scroll.get_vadjustment()
+        self.scroll_revision += 1
+        if not down and adj.get_value()>0:
+            self.follow = False
         target = max(0.0,min(max(0.0,adj.get_upper()-adj.get_page_size()),adj.get_value()+adj.get_page_size()*(.9 if down else -.9)))
         adj.set_value(target)
         if down and target + adj.get_page_size() >= adj.get_upper() - 24:
@@ -1113,6 +1137,29 @@ class LiveView(Gtk.Box):
     def changed(self,*_):
         if self.running and self.tick is None:
             self.tick = self.add_tick_callback(self.refresh)
+
+    def retry_repaint(self):
+        self.repaint_timer = None
+        self.changed()
+        return False
+
+    def incomplete_repaint(self,text):
+        # Hold only a disappearing tail. New output, changed replies and
+        # interactive controls must be presented immediately. Limit the wait
+        # from the first incomplete frame so a real clear always wins.
+        prior = getattr(self,'last_screen','')
+        if prior and (not text or prior.startswith(text+'\n')):
+            now = GLib.get_monotonic_time()
+            if self.repaint_deadline is None:
+                self.repaint_deadline = now+150000
+                self.repaint_timer = GLib.timeout_add(151,self.retry_repaint)
+            if now<self.repaint_deadline:
+                return True
+        if self.repaint_timer:
+            GLib.source_remove(self.repaint_timer)
+            self.repaint_timer = None
+        self.repaint_deadline = None
+        return False
 
     def refresh(self,*_):
         self.tick = None
@@ -1169,6 +1216,8 @@ class LiveView(Gtk.Box):
                 # The card shows the approval/choice. Keep the conversation above it, without a duplicate.
                 screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
         text,footer,thinking = parse_screen(screen,cursor)
+        if not mode and self.incomplete_repaint(text):
+            return False
         self.thinking_info = thinking
         if footer!=getattr(self,'last_footer',None) or text!=getattr(self,'last_screen',None):
             # Serializing colors is costly. Only do it when the screen text changed.
@@ -1214,7 +1263,8 @@ class LiveView(Gtk.Box):
         self.indicator()
         adj = self.scroll.get_vadjustment()
         follow = self.follow
-        position = adj.get_value()
+        position = self.history.position if self.history.position is not None else adj.get_value()
+        self.history.position = None
         old_size = self.buf.get_char_count()
         append = self.last and text.startswith(self.last)
         # Repaint just the changed lines. VTE may rewrite a line instead of appending.
@@ -1225,7 +1275,10 @@ class LiveView(Gtk.Box):
             if a!=b:
                 break
             common += 1
-        common = max(0,common-1)
+        # Preserve complete paragraphs (and embedded images) above the
+        # changing line. Rebuilding them per token invalidates GTK layout.
+        if common==len(lines) and common:
+            common -= 1
         while common and self.render_states[common][2]:
             common -= 1
         code,diff,_ = self.render_states[common]
@@ -1235,8 +1288,11 @@ class LiveView(Gtk.Box):
         self.rendered_lines = lines
         self._updating = True
         try:
-            _,start = self.buf.get_iter_at_line(common)
-            self.buf.delete(start,self.buf.get_end_iter())
+            if common and common==len(old):
+                self.buf.insert(self.buf.get_end_iter(),'\n')
+            else:
+                _,start = self.buf.get_iter_at_line(common)
+                self.buf.delete(start,self.buf.get_end_iter())
             self.images = [(a,w) for a,w in self.images if not a.get_deleted()]
             for n,line in enumerate(tail):
                 fence = not user_flags[n] and line.lstrip().startswith(('```','~~~'))
@@ -1270,10 +1326,15 @@ class LiveView(Gtk.Box):
                 self.fade = self.add_tick_callback(self.brighten)
         self.follow = follow
         if follow:
-            self.to_bottom()
+            if append and self.session.animate and fx.animations(self):
+                self.smooth_until = GLib.get_monotonic_time()+150000
+                self.bounds_changed(adj)
+            else:
+                self.to_bottom()
         else:
+            revision = self.scroll_revision
             def restore():
-                if self.running and not self.follow:
+                if self.running and not self.follow and revision==self.scroll_revision:
                     a = self.scroll.get_vadjustment()
                     self._programmatic_scroll = True
                     try:
@@ -1464,16 +1525,17 @@ class LiveView(Gtk.Box):
                 GLib.idle_add(self.to_bottom)
         return False
 
-    def pin_bottom(self):
+    def pin_bottom(self,remaining=0):
         adj = self.scroll.get_vadjustment()
         self._programmatic_scroll = True
         try:
-            adj.set_value(max(0.0,adj.get_upper()-adj.get_page_size()))
+            adj.set_value(max(0.0,adj.get_upper()-adj.get_page_size()-remaining))
         finally:
             self._programmatic_scroll = False
 
     def to_bottom(self):
         if self.running and self.follow:
+            self.smooth_until = 0
             # A TextView lays out long transcripts lazily. Targeting the end
             # mark validates the last paragraph before the final frame pin.
             self.output.scroll_to_mark(self.end_mark,0.0,True,0.0,1.0)

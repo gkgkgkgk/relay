@@ -36,6 +36,7 @@ _THINKING_LINE = re.compile(
 )
 _TOKENS_RE = re.compile(r'(?:[↑↓]\s*)?(\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?)',re.I)
 _ELAPSED_RE = re.compile(r'\b(\d+h\s*\d+m|\d+m\s*\d+s|\d+s)\b',re.I)
+_STOP_HINT = re.compile(r'^(?:press\s+)?(?:esc(?:ape)?|ctrl\+c)\s+(?:to\s+)?(interrupt|stop|cancel)\b')
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,8 @@ class ThinkingInfo:
 
 def parse_thinking_line(line):
     """If `line` is a live CLI spinner/thinking status row, return ThinkingInfo."""
-    m = _THINKING_LINE.match(line.strip())
+    line = line.strip()
+    m = _THINKING_LINE.match(line)
     if not m:
         return None
     meta = m.group('meta1') or m.group('meta2') or ''
@@ -56,6 +58,12 @@ def parse_thinking_line(line):
     tokens = re.sub(r'\s+', ' ', tok[1].strip()) if tok else ''
     elapsed = re.sub(r'\s+', ' ', el[1].strip()) if el else ''
     verb = (m.group('verb') or m.group('verb2') or '').strip().rstrip('.…')
+    # Ordinary bullets with durations are common in test reports. Require a
+    # stronger indication of live activity before hiding a line of output.
+    if (line[0] in '•·●○' and not m.group('verb') and not tok
+            and not re.search(r'\b(?:esc(?:ape)?|interrupt|cancel)\b',meta,re.I)
+            and not re.match(r'^(?:working|thinking|reasoning|planning|processing|generating)\b',verb,re.I)):
+        return None
     return ThinkingInfo(verb=verb,elapsed=elapsed,tokens=tokens)
 
 
@@ -65,14 +73,21 @@ def infer(screen):
     lines = [re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$','',line.strip()).strip().lower()
              for line in screen.splitlines() if line.strip()][-9:]
     menu = approvals.parse(screen)
-    if menu and menu.kind == 'approval':
-        # Any selectable yes/no menu at the bottom is a request for approval.
-        return 'approval'
+    if menu:
+        # Pickers also offer “Esc to cancel”. They aren't running a task.
+        return 'approval' if menu.kind=='approval' else 'unknown'
+    # Truncated popups may contain only the first option. Don't revive an
+    # earlier question after a new input prompt appears below the choices.
+    start = next((i+1 for i in reversed(range(len(lines)))
+                  if re.match(r'^[❯›>](?:\s|$)(?!\s*\d+[.)]\s)',lines[i])),0)
+    controls = lines[start:]
     if any(re.search(r'^(?:would you like to (?:run|make|proceed)|do you want to (?:allow|proceed|make))', s)
-           for s in lines) and any(re.search(r'^(?:[❯›>]\s*)?1\.\s*yes', s) for s in lines):
+           for s in controls) and any(re.search(r'^(?:[❯›>]\s*)?1\.\s*yes', s) for s in controls):
         return 'approval'
-    if any(re.search(r'\b(?:esc(?:ape)?|ctrl\+c)\s+(?:to\s+)?(?:interrupt|cancel|stop)\b', s) for s in lines[-5:]):
-        return 'working'
+    for i in range(max(0,len(lines)-5),len(lines)):
+        hint = _STOP_HINT.match(lines[i])
+        if hint and (hint[1]!='cancel' or i>=start):
+            return 'working'
     raw_tail = [re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$', '', l.strip()).strip()
                 for l in screen.splitlines() if l.strip()][-6:]
     if any(parse_thinking_line(s) for s in raw_tail):
