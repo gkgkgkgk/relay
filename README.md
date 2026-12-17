@@ -1,6 +1,16 @@
 # Relay
 
-A Linux project terminal built with GTK 4, VTE and Python. Run from this directory on NixOS with flakes and nix-command enabled. The first launch builds a local runtime from the nixpkgs registry.
+Relay is a Linux terminal for working with multiple AI agents across projects. Each agent runs in its own CLI. Relay helps you see what happened, inspect the details, and decide what context goes where.
+
+## Design principles
+
+- **Transparency.** Show which tools ran, which agents were called, and what changed in their context. Make it clear what Relay did and what the CLI reported. When the evidence is incomplete, say what’s unknown.
+- **Tactility.** Make a status indicator a way into the work. A click or keystroke should reveal the command, its output, or a subagent’s progress. Give immediate feedback and let people return to their place without losing a draft or scroll position.
+- **Efficiency.** Let each harness own its model, tools, permissions, and execution. Keep familiar CLI workflows intact. Make it easy to inspect, select, and pass along relevant context without repeating work or quietly adding model calls.
+
+## Getting started
+
+Relay uses GTK 4, VTE and Python. Run from this directory on NixOS with flakes and nix-command enabled. The first launch builds a local runtime from the nixpkgs registry.
 
 ```sh
 ./relay ~/Code/gnocchi ~/Code/GavBar
