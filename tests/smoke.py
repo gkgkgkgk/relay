@@ -295,15 +295,19 @@ sleep 10
                 codex = provider=='codex'
                 transcript = src.screen().rstrip()+'\n'
                 prompt = '› ' if codex else '> '
-                live = ('voice ● listen    f9 mute   /voice stop' if codex else
-                        'Live 00:01 · listening · f6 mute · esc hang up')
+                if codex:
+                    live = ' voice ● listening    f9 mute   /voice stop\n   mic ▁▃▅█  codex ▁▁▁▁\n\n'+prompt
+                    muted = ' voice ◌ muted    f9 unmute   /voice stop\n   mic ▁▁▁▁  codex ▁▁▁▁\n\n'+prompt
+                else:
+                    live = prompt+'\nLive 00:01 · listening · f6 mute · esc hang up'
+                    muted = live.replace('mute','unmute')
                 with patch.object(w,'is_active',return_value=True) as focused, \
                      patch.object(src.term,'get_text_format',return_value=prompt) as screen, \
                      patch.object(src.term,'feed_child') as feed,patch.object(src,'cursor_line',return_value=(2,prompt)):
                     assert view.call_start.get_visible()
                     view.call_start.emit('clicked')
                     feed.assert_called_once_with(b'\x1b[19~' if codex else b'\x1b[17~')
-                    screen.return_value = prompt+'\n'+live
+                    screen.return_value = transcript+live
                     src.update()
                     view.indicator()
                     assert view.call_bar.get_visible() and not view.mic.get_sensitive()
@@ -311,9 +315,13 @@ sleep 10
                     assert view.orb.state=='Listening' and not view.call_start.get_visible()
                     assert view.call_title.label.get_text()=='Listening'
                     if src.animate and view.get_settings().get_property('gtk-enable-animations'):
-                        # Listening in the focused tab: the orb follows a level-only meter.
-                        assert view.mic_meter.running and view.orb.source is view.mic_meter
-                        meter = view.mic_meter
+                        if codex:
+                            assert view.orb.source is src.voice_call and view.orb.source.current_level==1
+                            assert getattr(view,'mic_meter',None) is None
+                            meter = None
+                        else:
+                            assert view.mic_meter.running and view.orb.source is view.mic_meter
+                            meter = view.mic_meter
                     else:
                         meter = None
                     if not codex:
@@ -337,7 +345,7 @@ sleep 10
                     # Leaving the tab or window stops the meter at once.
                     assert not (meter and meter.running) and view.orb.source is None
                     feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
-                    screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
+                    screen.return_value = transcript+muted
                     src.update()
                     assert src.call=='Muted' and src.voice_call.paused
                     def away():
@@ -361,14 +369,14 @@ sleep 10
                     assert feed.call_count==3 and src.call_pending=='unmute'
                     feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
                     assert view.call_title.target=='Unmuting…'
-                    screen.return_value = prompt+'\n'+live
+                    screen.return_value = transcript+live
                     src.update()
                     view.indicator()
                     assert src.call=='Listening' and not src.call_pending and not src.voice_call.paused
                     # A mute you choose stays on across a switch.
                     view.call_mute.emit('clicked')
                     assert feed.call_count==4
-                    screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
+                    screen.return_value = transcript+muted
                     src.update()
                     assert src.call=='Muted' and not src.voice_call.paused
                     away()
@@ -382,16 +390,32 @@ sleep 10
                         yield 140
                         subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-call-muted.png'],check=True)
                     view.call_mute.emit('clicked')
-                    screen.return_value = transcript+prompt+'\n'+live
+                    screen.return_value = transcript+live
                     src.update()
                     view.indicator()
                     assert feed.call_count==5 and src.call=='Listening'
                     view.call_bar.get_last_child().emit('clicked')
                     feed.assert_called_with(b'\x1b[19~' if codex else b'\x1b')
                     assert view.call_title.target=='Ending…'
-                    if not codex:
-                        screen.return_value = '🎤 Stopped voice chat · 00:01\n'+prompt+'\n'+live
+                    screen.return_value = ('Voice conversation ended\n'+prompt if codex else
+                                           '🎤 Stopped voice chat · 00:01\n'+live)
+                    src.update()
+                    src.update()
+                    view.indicator()
+                    assert not src.call and not view.call_bar.get_visible()
+                    if codex:
+                        # A /voice call starts inside Codex, without a Relay button press.
+                        src.direct = 'slash'
+                        view.slash_grace = 0
+                        screen.return_value = transcript+live+'\n  42% context left\n  ? for shortcuts'
+                        view.refresh()
                         src.update()
+                        view.indicator()
+                        assert not src.direct and not src.voice_call.started_here
+                        assert view.call_bar.get_visible() and view.orb.state=='Listening'
+                        assert '/voice stop' not in view.last and 'mic ▁' not in view.last
+                        assert feed.call_count==6
+                        screen.return_value = transcript+'Voice conversation ended\n'+prompt
                         src.update()
                         view.indicator()
                         assert not src.call and not view.call_bar.get_visible()

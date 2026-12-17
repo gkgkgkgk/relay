@@ -179,6 +179,13 @@ class OrbVoiceTests(unittest.TestCase):
             VoiceOrb.follow(orb,1/60,0.0)
         self.assertEqual(orb.voice,0.0)
 
+    def test_meter_disappearing_between_animation_frames_decays_to_silence(self):
+        orb = NS(voice=1.)
+        self.assertTrue(0<VoiceOrb.follow(orb,1/60,None)<1)
+        for _ in range(100):
+            VoiceOrb.follow(orb,1/60,None)
+        self.assertEqual(orb.voice,0.)
+
     def test_only_the_listening_shape_follows_the_voice(self):
         orb = NS()
         self.assertEqual(VoiceOrb.listening(orb,orb_weights('Listening')),1)
@@ -205,6 +212,15 @@ class MicMeterRules(unittest.TestCase):
         self.assertIsNone(call.state)
         call.observe('codex','› \nvoice ● listen  F9 mute  /voice stop',2)
         self.assertFalse(mic_level.wanted(call,**ok))
+        view = self.view()
+        view.session.voice_call = call
+        with patch.object(mic_level,'MicMeter') as local:
+            LiveView.sync_mic_meter(view,True)
+            view.orb.listen.assert_called_with(None)
+            call.observe('codex','voice ● listening  F9 mute  /voice stop\nmic ▁▃█  codex ▁▁▁\n› ',2.5)
+            LiveView.sync_mic_meter(view,True)
+            view.orb.listen.assert_called_with(call)
+            local.assert_not_called()
         call = self.call()
         for screen in ('','Settings\nSearch\nEsc to close'):
             call.observe('codex',screen,3,obscured=True)

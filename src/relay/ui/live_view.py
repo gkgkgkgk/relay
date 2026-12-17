@@ -327,7 +327,7 @@ class LiveView(Gtk.Box):
         if self.brand.provider in VOICE_KEYS:
             key = 'F8' if self.brand.provider=='codex' else 'F6'
             self.call_start = fx.icon_control(Gtk.Button(focus_on_click=False,
-                tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Provider audio and a local mic meter for the orb'))
+                tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Provider audio, local meter if needed'))
             self.call_start.set_child(Gtk.Image.new_from_file(str(ICONS/'call-start.svg')))
             self.call_start.add_css_class('send-btn')
             self.call_start.connect('clicked',lambda *_: window.voice_action('start'))
@@ -733,9 +733,14 @@ class LiveView(Gtk.Box):
             self.call_mute.set_tooltip_text(mute)
             self.call_mute.update_property([Gtk.AccessibleProperty.LABEL],[mute])
         meter = getattr(self,'mic_meter',None)
+        self.call_mute.set_sensitive(call.can_mute)
         hint = ('Muted while you were away. Relay unmutes it when you return.' if call.paused and muted
                 else 'Voice state reported by '+self.brand.name+'. Switching away requests mute.')
-        if meter and meter.running:
+        if not call.can_mute:
+            hint = 'Mute shortcut unavailable. Check the microphone in '+self.brand.name+'.'
+        if self.orb.source is call:
+            hint += '\nThe orb follows the microphone level reported by '+self.brand.name+'.'
+        elif meter and meter.running:
             hint += '\nRelay is measuring local microphone volume for the orb. Audio is discarded.'
         elif meter and meter.failed:
             hint += '\nLocal microphone meter unavailable.'
@@ -747,25 +752,27 @@ class LiveView(Gtk.Box):
         """Run the orb's level meter only while the call listens in this focused tab."""
         meter = getattr(self,'mic_meter',None)
         window = self.window
+        call = self.session.voice_call
         run = listening and self.running and mic_level.wanted(
-            self.session.voice_call,window.active is self.session and window.composer is self,
+            call,window.active is self.session and window.composer is self,
             window.is_active(),True,bool(self.voice.state))
-        if run:
+        native = run and call.current_level is not None
+        if run and getattr(self,'focus_signal',None) is None:
+            self.focus_signal = window.connect('notify::is-active',
+                lambda *_: self.running and self.call_indicator(
+                    self.session.animate and fx.animations(self)))
+        if run and not native and call.started_here:
             if meter is None:
                 meter = self.mic_meter = mic_level.MicMeter()
-                # Leaving the window stops the meter at once, not on the next poll.
-                self.focus_signal = window.connect('notify::is-active',
-                    lambda *_: self.running and self.call_indicator(
-                        self.session.animate and fx.animations(self)))
             meter.start()
             self.orb.listen(meter if meter.running else None)
             return
-        self.orb.listen(None)
+        self.orb.listen(call if native else None)
         if meter is not None:
             meter.stop()
-            if not self.running:
-                window.disconnect(self.focus_signal)
-                self.mic_meter = None
+        if not self.running and getattr(self,'focus_signal',None) is not None:
+            window.disconnect(self.focus_signal)
+            self.focus_signal = self.mic_meter = None
 
     def agent_activity(self,now=None):
         """The verb and details for agent work, or None when idle.

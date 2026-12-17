@@ -12,7 +12,7 @@ Relay is a Linux terminal for working with AI coding agents across many projects
 - **Live agent view.** Markdown, code, diffs and local images render as a readable chat. The CLI still owns the session, so its commands, tools and permissions all work as usual.
 - **Approvals anywhere.** Answer a permission prompt in the chat, from the sidebar of any window, or from the Attention list.
 - **Real activity.** A thinking pill shows what the agent is doing, for how long and how many tokens. Working tabs animate, and finished work you haven't seen gets a dot.
-- **Native voice.** Start a provider's two-way call from the composer. A local PipeWire level meter animates the orb while the agent listens. Switching away requests mute. Returning requests unmute only for a mute Relay made. Check the call indicator for confirmation.
+- **Native voice.** Start a provider's two-way call from the composer. The call pill follows Codex's own microphone meter when available. For calls started in Relay, a local PipeWire meter can animate the orb when the provider has no meter. Switching away requests mute when Relay recognizes the shortcut. Returning requests unmute only for a mute Relay made. Check the call indicator for confirmation.
 - **Local dictation.** whisper.cpp runs on your machine, and the text lands in your draft, never sent until you send it.
 - **Interactive CLI screens.** Slash menus, choices and forms become controls. A CLI's own pages, such as `/config`, `/effort` or Codex's `/status`, open as cards in the chat with the CLI's colours and key hints, and close back to your draft.
 - **Chats and handoffs.** Browse every local Claude Code, Codex and Antigravity chat for a project. Resume one, or hand its context to a different agent.

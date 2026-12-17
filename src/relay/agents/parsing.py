@@ -6,7 +6,7 @@ import html as _html
 import re
 from gi.repository import GLib
 from relay.agents import antigravity, approvals
-from relay.agents.activity import (VOICE_KEYS, infer, parse_thinking_line, strip_interrupt,
+from relay.agents.activity import (codex_voice_strip, infer, parse_thinking_line, strip_interrupt,
                                    voice_control_row, voice_status)
 
 @dataclass(frozen=True)
@@ -582,6 +582,8 @@ def parse_screen(text,cursor=None):
     """Separate transcript, pinned CLI footer, and active thinking metadata."""
     text,cursor = particle_frame(text,cursor)
     text,cursor = prompt_frame(text,cursor)
+    if strip := codex_voice_strip(text):
+        text = '\n'.join(line for i,line in enumerate(text.splitlines()) if i not in strip.rows)
     lines = text.rstrip().splitlines()
     row,value = prompt_row(text,cursor)
     footer = []
@@ -603,7 +605,7 @@ def parse_screen(text,cursor=None):
         else:
             break
     pinned = []
-    voice = any(voice_status(provider,text) for provider in VOICE_KEYS) if footer else False
+    voice = voice_status('agy',text) if footer else None
     for raw in footer:
         line = raw.strip()
         if not line or _RULE.fullmatch(line) or voice and voice_control_row(line):

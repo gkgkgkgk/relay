@@ -18,7 +18,7 @@ gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, Gio, GLib, Pango, Vte
 from relay import ICONS, ROOT, VERSION
 from relay.agents import actions, approvals, parsing
-from relay.agents.activity import ATTENTION, VOICE_KEYS, foreground, infer, voice_status
+from relay.agents.activity import ATTENTION, VOICE_KEYS, foreground, infer, voice_controls
 from relay.data import archive, chats, usage
 from relay.session import Session
 from relay.ui import attachments, fx, live_view
@@ -1977,7 +1977,14 @@ class Project(Gtk.ApplicationWindow):
         if approvals.parse(screen) or s.state=='approval':
             self.notice('Answer the current prompt before using voice controls.')
             return
-        live = voice_status(provider,screen)
+        controls = voice_controls(provider,screen)
+        live = controls.state if controls else None
+        if action=='end' and controls and controls.end_conflict:
+            self.notice('Codex uses F8 for mute. Use /voice stop to end this call.')
+            return
+        if action=='mute' and controls and not controls.can_mute:
+            self.notice('The current call does not show the default mute shortcut.')
+            return
         if (bool(live)!=(action!='start') or bool(s.call)!=bool(live)
                 or action=='mute' and (s.call=='Muted')!=(live=='Muted')):
             self.notice('Voice controls changed. Check the current call status.')

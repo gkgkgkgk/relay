@@ -24,10 +24,15 @@ _AGY_CLOCK = re.compile(r'\blive\s+\d+:\d+(?::\d+)?\b',re.I)
 _KEY_GAP = r'(?:\s+|\s*[:·–—-]\s*|\]\s*)(?:to\s+)?'
 _AGY_KEYS = re.compile(rf'\b(?:f6{_KEY_GAP}(?:un)?mute|esc{_KEY_GAP}hang\s*up)\b',re.I)
 _CODEX_KEYS = re.compile(rf'\bf9{_KEY_GAP}(?:un)?mute\b',re.I)
+_CODEX_STRIP = re.compile(
+    r'^voice\s+(?P<marker>[^\w\s/]\ufe0f?\s+)?'
+    r'(?P<state>(?:connecting|listen(?:ing)?|speaking|thinking|heard|muted)\s+)?'
+    r'(?:(?P<binding>\S+(?:\s+\S+)?\s+(?:un)?mute)\s+)?/voice stop$',re.I)
+_CODEX_LEVELS = re.compile(r'^mic\s+([▁-█]+)\s+codex\s+[▁-█]+$',re.I)
 
 
 def voice_end(screen):
-    return next((line.strip() for line in reversed(screen.splitlines()[-12:])
+    return next((line.strip() for line in reversed(screen.rstrip().splitlines()[-12:])
                  if _VOICE_END.match(line)),None)
 
 
@@ -36,29 +41,88 @@ def voice_control_row(line):
                 or re.match(r'^(?:voice\s+[●◉○•]|/voice stop\s*$)',line,re.I))
 
 
-def voice_status(provider,screen):
-    """Read live controls, never a past 'conversation started' transcript message."""
-    if provider not in VOICE_KEYS:
-        return None
-    rows = [line.strip().lower() for line in screen.splitlines() if line.strip()][-7:]
-    # Use only the area below the last prompt. Some narrow layouts omit it.
-    start = next((i+1 for i in reversed(range(len(rows))) if rows[i][0] in '›❯>'),None)
-    tail = rows[start:] if start is not None else rows[-2:]
-    # A terminal repaint can leave the old controls above the end event.
-    last_end = next((i for i in reversed(range(len(tail))) if _VOICE_END.match(tail[i])),-1)
-    footer = ' '.join(tail[last_end+1:])
-    if provider=='agy':
-        if not (_AGY_CLOCK.search(footer) and _AGY_KEYS.search(footer)):
-            return None
-    elif not ((_CODEX_KEYS.search(footer) or re.search(r'\bvoice\s+[●◉○•].*?/voice stop\b',footer))
-              and (start is not None or re.match(r'^voice\b',footer))):
-        return None
+def _voice_state(footer):
     if re.search(r'\b(?:muted|unmute)\b',footer):
         return 'Muted'
     for word in ('connecting','speaking','thinking','listening','listen','heard'):
         if re.search(r'\b'+word+r'\b',footer):
             return 'Listening' if word=='listen' else word.capitalize()
     return 'Mic on' if re.search(rf'\bf[69]{_KEY_GAP}mute\b',footer) else 'Live'
+
+
+@dataclass(frozen=True)
+class VoiceControls:
+    state: str
+    rows: tuple[int,...] = ()
+    level: float | None = None
+    can_mute: bool = True
+    end_conflict: bool = False
+
+
+def codex_voice_strip(screen):
+    """Match the strip next to the current composer, including its optional meters.
+
+    Older versions put controls below the prompt and can wrap the mute key.
+    Keep row indices so the transcript hides only the controls we recognized.
+    """
+    if 'voice' not in screen.lower():
+        return None
+    rows = [(i,line.strip().lower()) for i,line in enumerate(screen.splitlines()) if line.strip()][-10:]
+    prompt = next((i for i in reversed(range(len(rows))) if rows[i][1][0] in '›❯>'),-1)
+    for i in reversed(range(len(rows))):
+        index,line = rows[i]
+        if _VOICE_END.match(line):
+            break
+        if not line.startswith('voice '):
+            continue
+        indices = [index]
+        j = i+1
+        if j<len(rows) and _CODEX_KEYS.match(rows[j][1].lstrip('[')):
+            line += ' '+rows[j][1]
+            indices.append(rows[j][0])
+            j += 1
+        if match := _CODEX_STRIP.fullmatch(line):
+            binding = match['binding'] or ''
+            if binding and not (match['marker'] or match['state']):
+                continue
+        elif 0<=prompt<i and re.fullmatch(r'voice\s+[●◉○•◌]\s+\w+\s+\[?'+_CODEX_KEYS.pattern,line):
+            # Legacy two-line footer without a stop hint.
+            binding = line[line.index('f9'):]
+        else:
+            continue
+        level = None
+        if j<len(rows) and (meters := _CODEX_LEVELS.fullmatch(rows[j][1])):
+            # Last two samples catch short peaks between PTY refreshes.
+            level = (ord(max(meters[1][-2:]))-ord('▁'))/7
+            indices.append(rows[j][0])
+            j += 1
+        if (prompt<0 and j!=len(rows)) or (i<prompt and j!=prompt):
+            continue
+        return VoiceControls(_voice_state(line),tuple(indices),level,
+                             can_mute=bool(_CODEX_KEYS.fullmatch(binding.lstrip('['))),
+                             end_conflict=bool(re.match(r'^\[?f8\b',binding)))
+    return None
+
+
+def voice_controls(provider,screen):
+    """Read live controls, never a past 'conversation started' transcript message."""
+    if provider=='codex':
+        return codex_voice_strip(screen)
+    if provider!='agy':
+        return None
+    rows = [line.strip().lower() for line in screen.splitlines() if line.strip()][-7:]
+    start = next((i+1 for i in reversed(range(len(rows))) if rows[i][0] in '›❯>'),None)
+    tail = rows[start:] if start is not None else rows[-2:]
+    last_end = next((i for i in reversed(range(len(tail))) if _VOICE_END.match(tail[i])),-1)
+    footer = ' '.join(tail[last_end+1:])
+    if _AGY_CLOCK.search(footer) and _AGY_KEYS.search(footer):
+        return VoiceControls(_voice_state(footer))
+    return None
+
+
+def voice_status(provider,screen):
+    controls = voice_controls(provider,screen)
+    return controls.state if controls else None
 
 
 @dataclass
@@ -76,6 +140,8 @@ class VoiceCall:
     missing: float | None = None
     started_here: bool = False
     controls_visible: bool = False
+    current_level: float | None = None
+    can_mute: bool = False
 
     @property
     def label(self):
@@ -95,11 +161,12 @@ class VoiceCall:
             self.paused = automatic
 
     def observe(self,provider,screen,now,obscured=False):
-        live = voice_status(provider,screen)
+        controls = voice_controls(provider,screen)
+        live = controls.state if controls else None
         ended = voice_end(screen)
         clocks = _AGY_CLOCK.findall(screen.lower()) if provider=='agy' and live else []
         stamp = clocks[-1] if clocks else None
-        stopped = ended and ended!=self.last_end
+        stopped = ended and ended!=self.last_end and not (provider=='codex' and live)
         if stopped and (self.state or self.pending=='end'):
             # AGY prints its stop message *above* the prompt, sometimes
             # retaining a final timer row underneath it for several frames.
@@ -114,6 +181,8 @@ class VoiceCall:
             self.last_end = ended
         # Stale display state can bridge a repaint, microphone permission cannot.
         self.controls_visible = bool(live and not obscured)
+        self.current_level = controls.level if self.controls_visible and live=='Listening' else None
+        self.can_mute = self.controls_visible and controls.can_mute
         if live:
             self.last_clock = stamp
             if not self.state:
@@ -121,13 +190,13 @@ class VoiceCall:
             self.state = live
             self.missing = None
             if (self.pending=='start' or self.pending=='mute' and live=='Muted'
-                    or self.pending=='unmute' and live not in ('Muted','Connecting')):
+                    or self.pending=='unmute' and live not in ('Muted','Connecting','Live')):
                 self.pending = None
             if ((live=='Muted' and self.warning=='Mute unconfirmed')
-                    or (live not in ('Muted','Connecting') and self.warning=='Unmute unconfirmed')
+                    or (live not in ('Muted','Connecting','Live') and self.warning=='Unmute unconfirmed')
                     or self.warning=='Start unconfirmed'):
                 self.warning = ''
-            if live!='Muted' and self.pending!='mute' and not self.warning:
+            if live not in ('Muted','Connecting','Live') and self.pending!='mute' and not self.warning:
                 self.paused = False
         elif self.state and not obscured:
             if self.missing is None:

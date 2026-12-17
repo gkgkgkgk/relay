@@ -11,7 +11,7 @@ gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, GLib, Pango, Vte
 from relay import ICONS, ROOT
 from relay.agents import antigravity, approvals, parsing
-from relay.agents.activity import ATTENTION, COLORS, VOICE_KEYS, VoiceCall, foreground, infer, voice_status
+from relay.agents.activity import ATTENTION, COLORS, VOICE_KEYS, VoiceCall, foreground, infer, voice_controls
 from relay.data import archive, chats
 from relay.ui import fx
 from relay.ui.motion import CursorGlide
@@ -165,8 +165,8 @@ class Session:
     def mute_background(self):
         if not self.voice_call.needs_mute() or (screen := Session.toggle_screen(self)) is None:
             return
-        live = voice_status(self.brand.provider,screen)
-        if live and live not in ('Muted','Connecting','Live'):
+        controls = voice_controls(self.brand.provider,screen)
+        if controls and controls.can_mute and controls.state not in ('Muted','Connecting','Live'):
             self.send_voice('mute',automatic=True)
 
     def resume_call(self):
@@ -178,7 +178,8 @@ class Session:
         if (not self.voice_call.needs_resume() or view and view.session is self and view.voice.state
                 or (screen := Session.toggle_screen(self)) is None):
             return
-        if voice_status(self.brand.provider,screen)=='Muted':
+        controls = voice_controls(self.brand.provider,screen)
+        if controls and controls.can_mute and controls.state=='Muted':
             self.send_voice('unmute',automatic=True)
 
     def cursor_line(self):

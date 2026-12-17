@@ -109,6 +109,63 @@ class InteractionTests(unittest.TestCase):
         body,_,_ = parsing.parse_screen('Try f9 mute\n› ',(2,'› '))
         self.assertIn('Try f9 mute',body)
 
+    def test_codex_call_strip_above_composer_drives_pill_without_leaking_into_chat(self):
+        prompt = '› Ask Codex to do anything'
+        meter = '\n   mic ▁▂▃▄▅█  codex ▁▁▁▁▁▁'
+        for controls,state in (
+                ('◌ connecting', 'Connecting'), ('⠋ connecting', 'Connecting'),
+                ('● listening    f9 mute', 'Listening'), ('● speaking   f9 mute', 'Speaking'),
+                ('● heard    f9 mute', 'Heard'), ('◌ muted   f9 unmute', 'Muted'),
+                ('●    f9 mute','Mic on'), ('','Live')):
+            for bars in ('',meter):
+                with self.subTest(controls=controls,bars=bars):
+                    screen = f'Answer\n voice {controls}   /voice stop{bars}\n\n{prompt}\n\n  42% context left\n  ? for shortcuts'
+                    call = VoiceCall()
+                    call.request('start',0)
+                    call.observe('codex',screen,4)
+                    self.assertEqual(call.label,state)
+                    self.assertEqual(parsing.split_screen(screen,(2,prompt)),('Answer','42% context left'))
+
+    def test_codex_voice_examples_and_stale_controls_do_not_start_calls(self):
+        strip = 'voice ● listening    f9 mute    /voice stop'
+        for body in ('Try '+strip,strip+'\nVoice conversation ended',strip+'\nMore recent reply',
+                     'mic ▁▂▃  codex ▄▅▆', 'voice commands include /voice stop'):
+            screen = body+'\n› '
+            call = VoiceCall()
+            call.observe('codex',screen,0)
+            self.assertIsNone(call.state,body)
+            self.assertEqual(parsing.split_screen(screen,(2,'› '))[0],body)
+
+    def test_codex_native_meter_follows_input_only_during_listening(self):
+        call = VoiceCall()
+        screen = 'voice ● listening   f9 mute   /voice stop\n  mic ▁▃█  codex ▁▁▁\n\n› '
+        call.observe('codex',screen,1)
+        self.assertEqual(call.current_level,1)
+        self.assertFalse(call.started_here)
+        call.observe('codex',screen.replace('▁▃█  codex ▁▁▁','▁▁▁  codex ▃▅█'),2)
+        self.assertEqual(call.current_level,0)
+        call.observe('codex',screen,3,obscured=True)
+        self.assertIsNone(call.current_level)
+        call.observe('codex',screen.replace('listening','speaking'),4)
+        self.assertIsNone(call.current_level)
+        call.observe('codex','Voice conversation ended\n› '+('\n'*24),5)
+        self.assertIsNone(call.label)
+
+    def test_codex_custom_bindings_show_the_call_without_sending_default_keys(self):
+        from relay.agents.activity import voice_controls
+        for key in ('f8','ctrl+f9','⌃x m','/voice'):
+            screen = f'voice ● listening    {key} mute    /voice stop\n› '
+            controls = voice_controls('codex',screen)
+            self.assertEqual(controls.state,'Listening')
+            self.assertFalse(controls.can_mute)
+            self.assertEqual(controls.end_conflict,key=='f8')
+            adj = NS(get_value=lambda:75,get_page_size=lambda:25,get_upper=lambda:100)
+            session = NS(voice_call=VoiceCall(state='Listening'),agent_active=lambda:True,
+                         brand=parsing.BRANDS['codex'],term=NS(get_vadjustment=lambda:adj),
+                         screen=lambda:screen,state='unknown',sending=False,direct=None,send_voice=Mock())
+            Session.mute_background(session)
+            session.send_voice.assert_not_called()
+
     def test_background_mute_waits_for_positive_ack_and_never_retries(self):
         call = VoiceCall()
         live = '› \nvoice ● listen   f9 mute   /voice stop'

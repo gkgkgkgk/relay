@@ -604,7 +604,7 @@ class VoiceOrb(Gtk.DrawingArea):
         self.t = None
         self.phase = 0.0
         self.ring = 0.0
-        self.source = None     # an object with .level in 0..1, while listening
+        self.source = None     # .current_level in 0..1, or None during a repaint
         self.voice = 0.0       # the smoothed level the contours follow
         self.set_draw_func(self.draw_orb)
         self.connect('map',self.sync)
@@ -638,6 +638,8 @@ class VoiceOrb(Gtk.DrawingArea):
 
     def follow(self,dt,level):
         """Ease the voice level: quick to rise, slower to fall. Pure, for tests."""
+        if level is None:
+            level = 0.0
         rate = 22 if level>self.voice else 5
         self.voice += (level-self.voice)*min(1.0,dt*rate)
         if self.voice<.002 and level==0:

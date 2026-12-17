@@ -1,7 +1,7 @@
 """A level-only microphone meter for the voice call orb.
 
-During a provider's native call the provider owns the audio. Relay opens a
-second reader on the default PipeWire source only to measure loudness while
+During a provider's native call the provider owns the audio. If it has no
+meter, Relay can open a second reader on the default PipeWire source while
 the call is listening to you. Each 10 ms frame becomes one number, then the
 audio is dropped: nothing is recorded, written to disk or sent anywhere.
 """
@@ -17,12 +17,13 @@ FRAME = RATE*2//100   # 10 ms of mono signed 16-bit PCM
 
 
 def wanted(call,active,focused,animate,dictating):
-    """Whether the meter should run for a call in the current tab.
+    """Whether the orb can follow a level in the current tab.
 
     Only while the provider reports that it is listening, with no mute, toggle
     or warning in flight, in the focused window's visible tab, with motion
     enabled and no local dictation using the microphone."""
-    return bool(call is not None and call.started_here and call.controls_visible
+    return bool(call is not None and (call.started_here or call.current_level is not None)
+                and call.controls_visible
                 and call.state=='Listening' and not call.pending
                 and not call.paused and not call.warning
                 and active and focused and animate and not dictating)
