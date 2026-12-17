@@ -174,10 +174,9 @@ class Loader(Gtk.Widget):
 
 @lru_cache(maxsize=48)
 def _project_texture(accent):
-    # Reuse the launcher vector, reversing the glyph for lighter backgrounds.
-    glyph = '#101113' if sum(c*w for c,w in zip(rgb(accent),(.21,.72,.07)))>.57 else '#fff'
-    svg = (Path(__file__).parent/'icons/relay.svg').read_text()
-    svg = svg.replace('fill="#fff"',f'fill="{glyph}"').replace('fill="#000"',f'fill="{accent}"')
+    # The bare mark, drawn in the project's accent. The tiled relay.svg is for launchers.
+    svg = (Path(__file__).parent/'icons/relay-mark.svg').read_text()
+    svg = svg.replace('fill="#fdf1db"',f'fill="{accent}"')
     loader = GdkPixbuf.PixbufLoader.new_with_type('svg')
     loader.set_size(64,64)
     loader.write(svg.encode())
@@ -185,8 +184,31 @@ def _project_texture(accent):
     return Gdk.Texture.new_for_pixbuf(loader.get_pixbuf())
 
 
+def _accent_style(widget, css):
+    provider = Gtk.CssProvider()
+    provider.load_from_string(css)
+    widget.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+    return widget
+
+
 def project_mark(accent):
-    return Gtk.Image(paintable=_project_texture(accent),pixel_size=20,valign=Gtk.Align.CENTER)
+    """The Relay mark in the project's accent. Hovering its button lights the mark's own outline."""
+    image = Gtk.Image(paintable=_project_texture(accent),pixel_size=20,valign=Gtk.Align.CENTER)
+    image.add_css_class('project-mark')
+    off,on = (f'0 0 2px alpha({accent},{a}), 0 0 5px alpha({accent},{b}), 0 0 11px alpha({accent},{c})'
+              for a,b,c in ((0,0,0),(1,.85,.55)))
+    return _accent_style(image, f"""
+        image.project-mark {{ -gtk-icon-shadow: {off}; }}
+        button:hover > image.project-mark {{ -gtk-icon-shadow: {on}; }}""")
+
+
+def project_dot(accent):
+    """A plain accent dot that stands for a project in lists."""
+    dot = Gtk.Box(valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+    dot.add_css_class('project-dot')
+    return _accent_style(dot, f"""
+        box.project-dot {{ background-color: {accent}; box-shadow: 0 0 6px 1px alpha({accent},0); }}
+        button:hover > box.project-dot {{ box-shadow: 0 0 6px 1px alpha({accent},.7); }}""")
 
 
 def ease_out(p):

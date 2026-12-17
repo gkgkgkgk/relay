@@ -692,6 +692,7 @@ class Project(Gtk.ApplicationWindow):
                 color: mix({c},white,.48);
             }}
             {scope} .side button:hover, {scope} headerbar button:hover {{background-color: alpha({c},.12);}}
+            {scope} button.project-color:hover, {scope} button.project-color:active {{background-color: transparent;}}
             {scope} .palette entry:focus-within {{outline-color: alpha({c},.68);}}
             {scope} .live .prompt {{caret-color: {c};}}
         """)
@@ -1330,7 +1331,7 @@ class Project(Gtk.ApplicationWindow):
         rows = []
         for w in self.app.projects.values():
             group = self.cached(('group',w),lambda w=w:self.group(w))
-            group.edit.set_child(fx.project_mark(w.accent))
+            group.edit.set_child(fx.project_dot(w.accent))
             row = box(spacing=9)
             row.append(label(w.name,'title',hexpand=True,max_width_chars=18))
             if w is not self and any(s.unread for s in w.sessions):
@@ -2018,7 +2019,7 @@ class Project(Gtk.ApplicationWindow):
                     continue
                 if not attention:
                     line = box(spacing=10)
-                    line.append(fx.project_mark(w.accent))
+                    line.append(fx.project_dot(w.accent))
                     line.append(label(w.name,'title',max_width_chars=22))
                     line.append(label(str(w.path.parent),'small',hexpand=True,max_width_chars=25))
                     line.append(label(str(len(matches))+' tab'+('s' if len(matches)!=1 else ''),'small'))
@@ -2031,7 +2032,7 @@ class Project(Gtk.ApplicationWindow):
                     line = s.row(True)
                     if attention:
                         line.prepend(label(w.name,'title',max_width_chars=16))
-                        line.prepend(fx.project_mark(w.accent))
+                        line.prepend(fx.project_dot(w.accent))
                         menu = approvals.parse(s.term.get_text_format(Vte.Format.TEXT) or '') if s.state=='approval' and s.brand and s.pid else None
                         if card := self.approval_card(s,menu=menu):
                             stacked = box(True,spacing=8)

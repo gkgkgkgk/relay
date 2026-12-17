@@ -35,6 +35,9 @@ button.flat.icon-control.compact { min-width: 22px; min-height: 22px; }
 button.icon-control:focus-visible { outline: 2px solid rgba(235,238,244,.8); outline-offset: 1px; }
 button.icon-control:disabled { opacity: .45; }
 button.icon-control:active { transform: scale(.94); }
+/* Project marks glow in their own shape on hover instead of sitting in a circle. */
+.project-mark { transition: -gtk-icon-shadow 180ms ease; }
+.project-dot { min-width: 10px; min-height: 10px; border-radius: 50%; transition: box-shadow 180ms ease; }
 .side,.palette {
   border-radius: 15px;
   border: 1px solid rgba(222,222,222,.13);
