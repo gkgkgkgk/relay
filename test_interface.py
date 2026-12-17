@@ -95,3 +95,65 @@ class AgentPresentation(unittest.TestCase):
         fgs, bgs = line_styles(html)
         self.assertIn("You've hit your usage limit", fgs)
         self.assertIn('multiline prompt line 2', bgs)
+
+class ReadingTests(unittest.TestCase):
+    def test_intentional_breaks_and_list_boundaries(self):
+        from interface import reflow_prose
+        for text in ('We should keep this clause exactly as written\nand leave its newline in place.',
+                     'Some lines include more than seventy-six characters but still finish before the edge.\nNext sentence.',
+                     'Make this line an explicit line break that is nearly at the right border.  \nNext line',
+                     '- A long item ending here which should be kept.\n- Another item'):
+            self.assertEqual(reflow_prose(text,120),text)
+        self.assertIn('• one\n• two',response('• Answer\n  • one\n  • two\n› ').replace('  ',''))
+    def test_incomplete_redraw_does_not_drop_long_response(self):
+        h = Scrollback()
+        text = '\n'.join('Reply %d'%i for i in range(140))
+        h.capture('› Prompt',80)
+        h.capture('\n'.join(text.splitlines()[112:]),80,displaced=['› Prompt']+text.splitlines()[:112])
+        self.assertEqual(h.update('\n'.join(text.splitlines()[112:]),80),'› Prompt\n'+text)
+
+class CodexRecovery(unittest.TestCase):
+    def test_verified_tail_restores_missing_rows_once(self):
+        rows = [f'Result {i:03d} has passed.' for i in range(140)]
+        h = Scrollback()
+        tail = '\n'.join(rows[-25:])
+        h.capture(tail,80)
+        self.assertFalse(h.recover_codex('Unrelated reply'))
+        self.assertTrue(h.recover_codex('\n'.join(rows)))
+        self.assertEqual(h.update(tail,80),'\n'.join(rows))
+        self.assertFalse(h.recover_codex('\n'.join(rows)))
+        self.assertEqual(len(h.history),115)
+        h = Scrollback()
+        h.capture('Done',80)
+        self.assertFalse(h.recover_codex('This was somebody else.\nDone'))
+
+class InlineCodeAndColors(unittest.TestCase):
+    def test_preserves_native_emphasis_without_coloring_whole_sentence(self):
+        from interface import line_styles
+        spans = {}
+        line = 'All tests passed in 2s'
+        fg,_ = line_styles('<pre>• All <b>tests</b> <font color="#75d6ac">passed</font> in 2s</pre>',spans)
+        self.assertNotIn(line,fg)
+        self.assertEqual(spans[line],[(4,9,'bold'),(10,16,'#75d6ac')])
+
+    def test_web_links_in_reader_escape_attributes(self):
+        from preview import markdown,render
+        markup = render(markdown('[Guide](https://example.org/?a=1&b=2)'))
+        self.assertIn('<a href="https://example.org/?a=1&amp;b=2">Guide</a>',markup)
+        self.assertNotIn('href=',render(markdown('[Bad](javascript:example)')))
+
+class StreamingLayout(unittest.TestCase):
+    def test_explicit_break_survives_screen_parsing(self):
+        from interface import reflow_prose
+        line = 'A Markdown paragraph with an explicit break at the right edge of this row.'
+        self.assertEqual(reflow_prose(response(line+'  \nnext line\n› '),80),line+'  \nnext line')
+
+    def test_link_wraps_without_spaces(self):
+        from interface import reflow_prose
+        first = 'https://example.org/articles/'+'a'*51
+        self.assertEqual(reflow_prose(first+'\n/second',len(first)),first+'/second')
+
+    def test_previous_claude_completion_does_not_end_a_new_turn(self):
+        from interface import finished_turn
+        self.assertFalse(finished_turn('✻ Brewed for 1s\n❯ Next task\n❯ '))
+        self.assertTrue(finished_turn('❯ Next task\n✻ Brewed for 1s\n❯ '))

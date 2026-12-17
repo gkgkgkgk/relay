@@ -7,7 +7,7 @@ let
   };
 in pkgs.stdenvNoCC.mkDerivation {
   pname = "relay-terminal";
-  version = "0.15.1";
+  version = "0.16.0";
   dontUnpack = true;
   nativeBuildInputs = [ pkgs.wrapGAppsHook4 pkgs.gobject-introspection ];
   buildInputs = [ pkgs.gtk4 pkgs.vte-gtk4 pkgs.gdk-pixbuf pkgs.librsvg ];

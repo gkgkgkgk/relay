@@ -2,6 +2,7 @@
 from contextlib import closing
 from dataclasses import dataclass
 import hashlib
+import colorsys
 import os
 from pathlib import Path
 import sqlite3
@@ -38,18 +39,34 @@ class Library:
     def connect(self):
         return sqlite3.connect(self.path,timeout=4)
 
-    def accent(self, project, rgb=None):
+    def accent(self, project, rgb=None, *, occupied=()):
         palette = ('#91b5ed','#edac83','#88cfb1','#bea0e8','#e599ae','#d9c27c',
                    '#83ced9','#aacc87','#9498eb','#df8f84','#b7bbca','#e5a4db')
         with closing(self.connect()) as db, db:
             known = dict(db.execute('SELECT path,rgb FROM accents'))
             key = str(project)
             if rgb is None:
-                if key in known:
+                taken = {c.lower() for c in occupied}
+                if key in known and known[key].lower() not in taken:
                     return known[key]
                 start = hashlib.sha256(bytes(project)).digest()[0] % len(palette)
-                choices = palette[start:]+palette[:start]
-                rgb = next((c for c in choices if c not in known.values()), choices[0])
+                choices = [c for c in palette[start:]+palette[:start] if c not in taken]
+                if not choices:
+                    # Expand the palette for people with many simultaneous projects.
+                    for i in range(len(taken)+1):
+                        rgb = colorsys.hls_to_rgb((start/12+i*.618034)%1,.71,.59)
+                        candidate = '#' + ''.join(f'{round(v*255):02x}' for v in rgb)
+                        if candidate not in taken:
+                            choices.append(candidate)
+                def contrast(c):
+                    def channels(s):
+                        return tuple(bytes.fromhex(s[1:]))
+                    return min((sum((a-b)**2 for a,b in zip(channels(c),channels(t)))
+                                for t in taken), default=0)
+                fresh = [c for c in choices if c not in known.values()]
+                rgb = max(fresh or choices,key=contrast)
+                if key in known:
+                    return rgb  # Keep the user's preferred color for the next launch.
             db.execute('INSERT OR REPLACE INTO accents VALUES(?,?)',(key,rgb))
             return rgb
 

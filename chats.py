@@ -243,6 +243,8 @@ def command(provider, chat=None, note=None, project=None):
     if provider=='claude':
         args.extend(['--append-system-prompt',actions.INSTRUCTIONS])
     elif provider=='codex':
+        # Keep displaced rows in VTE even when a response arrives in one burst.
+        args.append('--no-alt-screen')
         args.extend(actions.codex_flags(project or (chat.project if chat else Path.cwd())))
     if note:
         if provider=='agy':

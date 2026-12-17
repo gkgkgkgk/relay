@@ -57,5 +57,21 @@ class ProjectColors(unittest.TestCase):
             lib.accent(root/'a','#56789a')
             self.assertEqual(Library(root).accent(root/'a'),'#56789a')
 
+
+class WindowAccents(unittest.TestCase):
+    def test_temporary_collision_and_exhaustion(self):
+        with tempfile.TemporaryDirectory() as root:
+            lib = Library(Path(root))
+            project = Path(root)/'original'
+            lib.accent(project,'#AABBCC')
+            occupied = {'#aabbcc'}
+            self.assertNotIn(lib.accent(project,occupied=occupied).lower(),occupied)
+            self.assertEqual(lib.accent(project),'#AABBCC')
+            for i in range(22):
+                accent = lib.accent(Path(root)/str(i),occupied=occupied)
+                self.assertNotIn(accent,occupied)
+                occupied.add(accent)
+
+
 if __name__=='__main__':
     unittest.main()

@@ -29,7 +29,7 @@ from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.15.1'
+VERSION = '0.16.0'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -114,6 +114,7 @@ class Session:
         self.direct = None
         self.scrollback = interface.Scrollback()
         self.colors = {}
+        self.ansi = {}
         self.bg_lines = set()
         self.live_bg = set()
         self.live_colors = {}
@@ -133,6 +134,8 @@ class Session:
         self.thread = None
         self.unread = False
         self.settle = None
+        self.last_work = 0
+        self.reply_pending = False
         self.resume_seen = None
         self.animate = True
         self.draft.connect('changed', self._draft_edited)
@@ -171,6 +174,61 @@ class Session:
         line,_ = t.get_text_range_format(Vte.Format.TEXT,row,0,row,t.get_column_count()-1)
         return col,line or ''
 
+    def capture_transcript(self,text):
+        t = self.term
+        adj = t.get_vadjustment()
+        top = int(adj.get_upper()-adj.get_page_size())
+        cols = t.get_column_count()
+        h = self.scrollback
+        previous = h.top
+        h.top = top
+        displaced = None
+        # A resumed CLI can print several screens before its first frame.
+        # Never import shell history from before a manually started agent.
+        if previous is None and self.argv and self.argv[0] in interface.BRANDS:
+            previous = 0
+        if previous is not None and top>previous and h.columns in (None,cols):
+            raw,_ = t.get_text_range_format(Vte.Format.TEXT,max(previous,top-50000),0,top-1,cols-1)
+            if raw:
+                rows = interface.transcript_lines(raw.splitlines())
+                displaced = interface.mask_images('\n'.join(rows),self.image_refs).split('\n') if rows else []
+        h.capture(text,cols,displaced)
+
+    def check_reply(self):
+        # Inline sessions have real scrollback. Some full-screen CLIs instead
+        # replace the entire grid with the tail of a completed response.
+        h = self.scrollback
+        if (h.top!=0 or self.direct or self.state not in ('unknown','completed')
+                or len(h.previous)<max(4,self.term.get_row_count()//2)
+                or self.reply_pending or h.checked==h.previous):
+            return
+        h.checked = h.previous
+        self.reply_pending = True
+        pid,project = self.pid,self.directory()
+        known = self.chat.key if self.chat else None
+        def done(body):
+            self.reply_pending = False
+            if (self in self.window.sessions and self.pid==pid and self.scrollback is h
+                    and h.checked==h.previous and self.state in ('unknown','completed')
+                    and h.recover_codex(interface.mask_images(body,self.image_refs))):
+                view = self.window.composer
+                if view and view.session is self:
+                    view.changed()
+            return False
+        def read():
+            body = ''
+            try:
+                key = chats.live_key(pid) or known
+                if key and key[0]=='codex':
+                    recent = chats.recent_replies(project,key)
+                    if recent:
+                        body = recent[0][1]
+            except (OSError,ValueError,TypeError,KeyError,archive.sqlite3.Error):
+                pass
+            finally:
+                GLib.idle_add(done,body)
+        threading.Thread(target=read,daemon=True).start()
+
     def detect_launch(self,t):
         # Catch a foreground change before GTK paints the first agent frame.
         if not self.pid:
@@ -181,7 +239,7 @@ class Session:
                 if self.state!='approval' and not agy_prompt.needs_terminal(screen):
                     text = interface.response(screen,self.cursor_line())
                     self.capture_colors()
-                    self.scrollback.capture(interface.mask_images(text,self.image_refs),t.get_column_count())
+                    self.capture_transcript(interface.mask_images(text,self.image_refs))
             return
         if self.window.active is not self:
             return
@@ -205,7 +263,9 @@ class Session:
             html = self.term.get_text_format(Vte.Format.HTML) or ''
         except (GLib.Error,TypeError):
             return
-        fgs, bgs = interface.line_styles(html)
+        fgs, bgs = interface.line_styles(html,self.ansi)
+        while len(self.ansi)>3000:
+            self.ansi.pop(next(iter(self.ansi)))
         self.colors.update(fgs)
         self.live_bg = bgs
         self.live_colors = fgs
@@ -339,6 +399,7 @@ class Session:
             self.thread = None
             self.last_footer_text = ''
             self.colors.clear()
+            self.ansi.clear()
             self.bg_lines.clear()
             self.sent_lines.clear()
             self.confirmed = None
@@ -353,7 +414,20 @@ class Session:
                     GLib.idle_add(self.window.resume_picker,self,*picker)
             else:
                 self.resume_seen = None
+        # Claude redraws the spinner between tool calls. Hold only inferred
+        # activity through brief gaps. Explicit events and menus win at once.
+        now = GLib.get_monotonic_time()
+        if agent=='Claude Code' and not self.explicit:
+            if state=='working':
+                self.last_work = now
+            elif (state=='unknown' and old==(self.name,'working') and now-self.last_work<1800000
+                  and not approvals.parse(screen) and not interface.finished_turn(screen)):
+                state = 'working'
+        else:
+            self.last_work = 0
         self.state = self.explicit or state
+        if agent=='Codex':
+            self.check_reply()
         menu = approvals.parse(self.screen()) if self.state=='approval' else None
         key = (menu.signature,menu.selected.number) if menu and menu.selected else None
         menu_changed = key!=self.approval_key
@@ -408,7 +482,7 @@ class Project(Gtk.ApplicationWindow):
         self.app, self.path = app, path
         self.name = path.name or '/'
         self.set_title(f'{self.name} — Relay · {path}')
-        self.accent = app.library.accent(path)
+        self.accent = app.library.accent(path,occupied=(w.accent for w in app.projects.values()))
         self.tint = Gtk.CssProvider()
         self.scope = 'project-'+uuid.uuid4().hex
         self.add_css_class(self.scope)
@@ -474,9 +548,8 @@ class Project(Gtk.ApplicationWindow):
         body.append(self.side_slide)
         heading = box()
         heading.append(label('PROJECTS', 'caption', hexpand=True))
-        plus = button('Open project  Ctrl Shift O', self.open_project)
-        plus.set_label('')
-        plus.set_child(Gtk.Label(label='+'))
+        plus = button('Open project  Ctrl Shift O',self.open_project,'plus')
+        plus.get_child().set_pixel_size(16)
         plus.add_css_class('plus')
         plus.set_valign(Gtk.Align.CENTER)
         heading.append(plus)
@@ -620,6 +693,26 @@ class Project(Gtk.ApplicationWindow):
             if ctrl and k=='space':
                 self.switch()
                 return True
+            if ctrl and k in ('c','C') and not (mods & Gdk.ModifierType.ALT_MASK):
+                view = self.composer
+                # An explicit selection always wins, even with a CLI menu open.
+                for buf in (view.buf,self.active.draft):
+                    if buf.get_has_selection():
+                        buf.copy_clipboard(self.get_clipboard())
+                        return True
+                if shift:
+                    return True
+                if view.voice.recording:
+                    view.voice.stop(cancel=True)
+                    return True
+                session = self.active
+                if session.agent_active():
+                    session.navigating = False
+                    if session.queue:
+                        session.queue_paused = True
+                        view.render_queue()
+                    session.term.feed_child(b'\x03')
+                return True
             if self.active.direct:
                 if not self.active.agent_active():
                     self.active.direct = None
@@ -727,11 +820,6 @@ class Project(Gtk.ApplicationWindow):
             if ctrl and k in ('plus','equal','minus','0'):
                 self.composer.zoom(k)
                 return True
-            if ctrl and shift and k in ('c','C'):
-                view = self.composer
-                buf = view.buf if view.buf.get_has_selection() else self.active.draft
-                buf.copy_clipboard(self.get_clipboard())
-                return True
             if ctrl and k in ('v','V') and self.active.brand:
                 self.composer.editor.grab_focus()
                 if not self.composer.sending:
@@ -741,7 +829,6 @@ class Project(Gtk.ApplicationWindow):
                 getattr(self, KEYS[k.lower()][1])()
                 return True
             if ctrl and shift and k in ('m','M'):
-                self.dismiss_compose()
                 self.read_response()
                 return True
             if ctrl and k=='space':
@@ -1951,9 +2038,15 @@ class Project(Gtk.ApplicationWindow):
 
     def read_response(self):
         t = self.active.term
-        selected = t.get_text_selected(Vte.Format.TEXT)
-        text = selected or self.visible_text()
-        raw = interface.response(text) if self.active.brand and not selected else text
+        if self.composer:
+            view = self.composer
+            bounds = view.buf.get_selection_bounds()
+            selected = view.buf.get_text(*bounds,True) if bounds else None
+            raw = text = selected or view.last
+        else:
+            selected = t.get_text_selected(Vte.Format.TEXT)
+            text = selected or self.visible_text()
+            raw = interface.response(text) if self.active.brand and not selected else text
         try:
             child = document(raw,self.active.directory())
         except (OSError,ValueError,GLib.Error,RecursionError) as error:
@@ -2410,83 +2503,86 @@ class Project(Gtk.ApplicationWindow):
         d.present()
 
     def usage(self):
-        d,panel,_ = self.popup('Harness usage',620,520)
+        d,panel,_ = self.popup('Harness usage',890,470)
         head = box(spacing=10)
-        head.append(label('USAGE ACROSS HARNESSES','eyebrow',hexpand=True))
+        head.append(label('HARNESS USAGE','eyebrow',hexpand=True))
         refresh_btn = button('Refresh',lambda: load())
         head.append(refresh_btn)
         panel.append(head)
-        body = box(True,spacing=10)
-        panel.append(Gtk.ScrolledWindow(child=body,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER))
+        summary = box(homogeneous=True,spacing=12)
+        details = box(homogeneous=True,spacing=12,valign=Gtk.Align.START)
+        panel.append(summary)
+        panel.append(Gtk.Separator())
+        panel.append(Gtk.ScrolledWindow(child=details,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER))
+
+        def note(text,style='usage-sub'):
+            line = Gtk.Label(label=text,xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
+            line.add_css_class(style)
+            return line
 
         def meter_row(provider,m):
-            wrap = box(True,spacing=4)
-            top = box(spacing=8)
+            wrap = box(True,spacing=5)
+            top = box(spacing=6)
             top.append(label(m.label,'usage-stat',hexpand=True))
-            pct = max(0.0,min(100.0,m.percent))
-            right = f'{pct:.0f}%' + (f'  ·  {m.reset_text}' if m.reset_text else '')
-            top.append(label(right,'usage-sub'))
+            pct = max(0.,min(100.,m.percent))
+            top.append(label(f'{pct:.0f}%','usage-number'))
             wrap.append(top)
-            track = box()
+            track = Gtk.ProgressBar(fraction=pct/100)
             track.add_css_class('usage-track')
-            fill = box(halign=Gtk.Align.START)
-            fill.add_css_class('usage-fill')
-            fill.add_css_class(m.severity if m.severity!='normal' else provider)
-            fill.set_size_request(max(4,int(5.4*pct)),7)
-            track.append(fill)
+            track.add_css_class(m.severity if m.severity!='normal' else provider)
             wrap.append(track)
+            if m.reset_text:
+                wrap.append(note(m.reset_text))
             return wrap
 
         def render(items):
             if not d.get_visible():
                 return False
-            clear(body)
+            refresh_btn.set_sensitive(True)
+            clear(summary)
+            clear(details)
             for item in items:
-                card = box(True,spacing=8)
+                card = box(True,spacing=9)
                 card.add_css_class('usage-card')
                 card.add_css_class(item.provider)
-                top = box(spacing=9)
-                brand = interface.BRANDS[item.provider]
-                top.append(brand_mark(brand))
+                top = box(spacing=7)
+                top.append(brand_mark(interface.BRANDS[item.provider]))
                 top.append(label(item.name,'title',hexpand=True))
-                if item.plan:
-                    b = label(item.plan,'badge')
-                    b.add_css_class(item.provider)
-                    top.append(b)
-                if item.live_tabs:
-                    top.append(label(f'{item.live_tabs} open','small'))
+                top.append(label(f'{item.live_tabs} open','small'))
                 card.append(top)
-                for m in item.meters:
-                    card.append(meter_row(item.provider,m))
-                stats = box(spacing=14)
-                if item.today_label:
-                    stats.append(label('24h: '+item.today_label,'usage-stat'))
-                if item.week_label:
-                    stats.append(label('7d: '+item.week_label,'usage-sub'))
-                card.append(stats)
-                if item.total_label:
-                    card.append(label(item.total_label,'usage-sub'))
-                for ln in item.live_notes[:2]:
-                    card.append(label('Live: '+ln,'usage-sub',tooltip_text=ln))
+                for period,value in (('24h',item.today_label),('7d',item.week_label)):
+                    row = box(spacing=6)
+                    row.append(label(period,'usage-period',width_chars=3))
+                    row.append(label(value or '—','usage-stat',tooltip_text=value or None))
+                    card.append(row)
+                summary.append(card)
+
+                column = box(True,spacing=13)
+                column.add_css_class('usage-details')
+                for meter in item.meters:
+                    column.append(meter_row(item.provider,meter))
+                if not item.meters:
+                    column.append(note('No local quota data','usage-stat'))
+                if item.plan or item.total_label:
+                    column.append(note(' · '.join(filter(None,(item.plan,item.total_label))),'usage-stat'))
+                for text in item.live_notes:
+                    column.append(note(text,'usage-stat'))
                 if item.note:
-                    note = label(item.note,'usage-sub',tooltip_text=item.note)
-                    note.set_wrap(True)
-                    note.set_ellipsize(Pango.EllipsizeMode.NONE)
-                    card.append(note)
-                body.append(card)
+                    column.append(note(item.note))
+                details.append(column)
             return False
 
         def load():
-            clear(body)
-            body.append(label('Reading local usage data…','small'))
+            refresh_btn.set_sensitive(False)
             live = [s for w in self.app.projects.values() for s in w.sessions]
             def work():
                 items = usage.collect(live)
                 GLib.idle_add(render,items)
             threading.Thread(target=work,daemon=True).start()
 
-        load()
+        summary.append(label('Reading local usage data…','small'))
         d.present()
+        load()
 
     def help(self):
         d,panel,_ = self.popup('Relay shortcuts',440)
@@ -2501,6 +2597,7 @@ class Project(Gtk.ApplicationWindow):
         panel.append(label('Ctrl Enter     Run selection or review draft in terminal'))
         panel.append(label('Ctrl Tab  /  Ctrl Shift Tab     Cycle terminals'))
         panel.append(label('Ctrl +  /  −  /  0     Zoom in, out, reset'))
+        panel.append(label('Ctrl C     Copy selection or send Ctrl C to the agent'))
         panel.append(label('Ctrl Shift D     Start or stop local dictation'))
         panel.append(label(f'Relay {VERSION}','version'))
         d.present()

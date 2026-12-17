@@ -210,6 +210,15 @@ _LIMIT = re.compile(r'^(?:[⚠!△]\ufe0f?\s*)?(?:(?:you(?:[\x27’]ve| have)?\s
 _META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brewed for|cooked for|churned for|thought for|elapsed|finished in|completed in|compacted conversation|context compacted|background terminal|ran \d+ commands?|explored \d+ files?)\b',re.I)
 
 
+def finished_turn(screen):
+    for row in reversed(screen.rstrip().splitlines()[-8:]):
+        if re.match(r'^[❯›]\s+\S',row.strip()):
+            return False
+        if re.match(r'^[─━ ·✻✳✽✶*]*(?:worked|brewed|baked|cooked|thought|churned) for\b',row.strip(),re.I):
+            return True
+    return False
+
+
 def parse_screen(text,cursor=None):
     """Separate transcript, pinned CLI footer, and active thinking metadata."""
     text,cursor = prompt_frame(text,cursor)
@@ -242,26 +251,37 @@ def parse_screen(text,cursor=None):
         line = re.sub(r'^(?:← for .*?·\s*)?\? for shortcuts\s*','',line,flags=re.I)
         if line and not line.lower().startswith(('esc to interrupt','ctrl+c to interrupt','shift+tab to cycle')) and line not in pinned:
             pinned.append(line)
+    cleaned = transcript_lines(lines)
+    if not thinking and len(cleaned)<len(lines):
+        thinking = next((info for raw in reversed(lines[-8:]) if (info:=parse_thinking_line(raw))),None)
+    return '\n'.join(cleaned).strip('\n'),'   ·   '.join(pinned),thinking
+
+
+def transcript_lines(lines):
     cleaned = []
     fence = None
     # Strip any live thinking spinner lines near the bottom of the screen too.
     tail_floor = max(0,len(lines)-8)
     for idx,raw in enumerate(lines):
         line = raw.rstrip()
+        if line and raw.endswith('  '):
+            line += '  '
         if fence:
             if line.strip().startswith(fence):
                 fence = None
         else:
-            if idx>=tail_floor and (info := parse_thinking_line(line)) is not None:
-                thinking = thinking or info
+            if idx>=tail_floor and parse_thinking_line(line):
                 continue
             if _RULE.fullmatch(line) and not _ART.search(line):
                 line = ''
-            line = re.sub(r'^\s*[⏺●•]\ufe0f?\s+', '',line)
+            is_list = line.startswith('• ') and any(lines[j].startswith('• ')
+                     for j in (idx-1,idx+1) if 0<=j<len(lines))
+            if not is_list:
+                line = re.sub(r'^[⏺●•]\ufe0f?\s+', '',line)
             if line.strip().startswith(('```','~~~')):
                 fence = line.strip()[:3]
         cleaned.append(line)
-    return '\n'.join(cleaned).strip('\n'),'   ·   '.join(pinned),thinking
+    return cleaned
 
 
 def split_screen(text,cursor=None):
@@ -316,7 +336,7 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
     if not text or '\n' not in text:
         return text
     lines = text.split('\n')
-    wrap_at = max(48,min(columns-8,76)) if columns and columns>=56 else 56
+    wrap_at = max(16,(columns or 80)-6)
     out = []
     code = False
     diff = False
@@ -346,7 +366,7 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
             if c:
                 colors[km] = c
 
-    for line in lines:
+    for index,line in enumerate(lines):
         fence = line.lstrip().startswith(('```','~~~'))
         if fence:
             code = not code
@@ -396,14 +416,14 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
         )
         if can_join:
             first_word = cs.split(None,1)[0]
-            near_edge = len(ps)+1+len(first_word)>=wrap_at
-            mid_sentence = (
-                len(ps.strip())>=40
-                and (ps[-1] in ',;—–-' or ps[-1].isalpha())
-                and cs[0].islower()
-            )
-            if near_edge or mid_sentence:
-                merged = ps+cs if ps.endswith('-') and len(ps)>=2 and ps[-2].isalpha() and cs[0].islower() else ps+' '+cs
+            # Only the last physical row can be evidence of a hard wrap.
+            # A growing merged paragraph otherwise swallows every newline.
+            physical = lines[index-1]
+            near_edge = len(physical.rstrip())+min(14,len(first_word))+1>=wrap_at
+            if near_edge and not physical.endswith('  '):
+                hyphen = ps.endswith('-') and len(ps)>=2 and ps[-2].isalpha() and cs[0].islower()
+                url = (len(physical.rstrip())>=(columns or 80)-1 and re.search(r'https?://\S+$',ps))
+                merged = ps+cs if hyphen or url else ps+' '+cs
                 propagate_color(prev,line,merged)
                 out[-1] = merged
                 continue
@@ -451,16 +471,27 @@ def readable(hexcode):
     return normalize_color(hexcode) is not None
 
 
-def line_styles(markup):
+def line_styles(markup,spans=None):
     """Extract per-line foreground colors and non-default background markers from VTE HTML."""
     fg_out = {}
     bg_out = set()
     fgs,bgs = [],[]
     chars,fg_counts,bg_chars,total_chars = [],{},0,0
+    bold = italic = offset = 0
+    ranges = []
 
     def finish():
-        nonlocal bg_chars,total_chars
-        text = line_key(''.join(chars))
+        nonlocal bg_chars,total_chars,offset
+        raw = ''.join(chars)
+        text = line_key(raw)
+        if spans is not None and text and ranges:
+            margin = raw.find(text)
+            runs = [(max(0,a-margin),min(len(text),b-margin),tag) for a,b,tag in ranges
+                    if b>margin and a<margin+len(text)]
+            if runs:
+                spans[text] = runs
+        offset = 0
+        ranges.clear()
         total = sum(fg_counts.values())
         if len(text)>=3 and total:
             color,count = max(fg_counts.items(),key=lambda kv:kv[1])
@@ -483,12 +514,24 @@ def line_styles(markup):
                     finish()
                     continue
                 chars.append(part)
+                if spans is not None and part.strip():
+                    if bold:
+                        ranges.append((offset,offset+len(part),'bold'))
+                    if italic:
+                        ranges.append((offset,offset+len(part),'italic'))
+                    if fg and (ink:=normalize_color(fg)):
+                        ranges.append((offset,offset+len(part),ink))
+                offset += len(part)
                 weight = sum(1 for c in part if not c.isspace())
                 if weight:
                     fg_counts[fg] = fg_counts.get(fg,0)+weight
                     total_chars += weight
                     if bg and bg.lower() not in ('#111111','#000000'):
                         bg_chars += weight
+        elif m[2] in ('b','strong'):
+            bold = max(0,bold+(-1 if m[1] else 1))
+        elif m[2] in ('i','em'):
+            italic = max(0,italic+(-1 if m[1] else 1))
         elif m[2] in ('font','span'):
             if m[1]:
                 if m[2]=='font' and fgs:
@@ -519,13 +562,18 @@ class Scrollback:
         self.discarded = 0
         self.columns = None
         self.position = None
+        self.top = self.checked = None
 
-    def capture(self,text,columns):
+    def capture(self,text,columns,displaced=None):
         lines = text.splitlines()
         old = self.previous
-        if not lines:
+        if displaced is not None:
+            # The normal screen provides exact displaced rows, even if two
+            # successive visible screens do not overlap at all.
+            self.history.extend(displaced)
+        elif not lines:
             return
-        if columns==self.columns and old and lines!=old:
+        elif columns==self.columns and old and lines!=old:
             # Use the longest stable overlap, tolerating blanks and a changing tail.
             for offset in range(len(old)):
                 if old[offset]!=lines[0]:
@@ -536,19 +584,61 @@ class Scrollback:
                 if (n>=2 and any(s.strip() for s in lines[:n]) or
                         n==1 and len(lines[0].strip())>=12 and offset==len(old)-1):
                     self.history.extend(old[:offset])
-                    if len(self.history)>50000:
-                        self.discarded += len(self.history)-50000
-                        self.history = self.history[-50000:]
                     break
             else:
                 # A fresh user turn can replace the entire alternate screen.
                 if (old[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0] not in old
                         and not any(line in old for line in lines if line.strip())):
                     self.history.extend(old)
-                    if len(self.history)>50000:
-                        self.discarded += len(self.history)-50000
-                        self.history = self.history[-50000:]
+        self.trim()
         self.previous,self.columns = lines,columns
+
+    def trim(self):
+        if len(self.history)>50000:
+            self.discarded += len(self.history)-50000
+            self.history = self.history[-50000:]
+
+    def recover_codex(self,reply):
+        """Restore a lost prefix only when the visible grid matches the final reply."""
+        if not reply or not self.previous:
+            return False
+        rows = self.previous.copy()
+        while rows and (not rows[-1].strip() or _META.match(rows[-1].strip())):
+            rows.pop()
+        # Ignore presentation-only differences such as wrapping or Markdown
+        # emphasis. A short/common ending is insufficient to identify a reply.
+        def key(text):
+            return re.sub(r'[\s`*#•]+','',text)
+        suffix = key('\n'.join(rows))
+        source = key(reply)
+        if len(suffix)<128 or len(source)<=len(suffix) or not source.endswith(suffix):
+            return False
+        missing = source[:-len(suffix)]
+        prior = key('\n'.join(self.history[-len(reply.splitlines())-4:]))
+        if prior.endswith(missing) or source.count(suffix)>1:
+            return False
+        # Only insert whole missing rows. Don't splice words from the log
+        # into the middle of a live, partially wrapped terminal row.
+        head = []
+        size = 0
+        for line in reply.splitlines():
+            size += len(key(line))
+            if size>len(missing):
+                break
+            head.append(line)
+        if not head:
+            return False
+        # The beginning may already have scrolled into Relay's own history.
+        common = 0
+        for i,line in enumerate(reversed(self.history[-len(head):]),1):
+            if key(line)==key(head[0]) and key('\n'.join(self.history[-i:]))==key('\n'.join(head[:i])):
+                common = i
+        if common>=len(head):
+            return False
+        self.history.extend(head[common:])
+        self.trim()
+        return True
+
 
     def update(self,text,columns):
         self.capture(text,columns)
@@ -632,8 +722,8 @@ class LiveView(Gtk.Box):
         self.end_mark = self.buf.create_mark('end',self.buf.get_end_iter(),False)
         self.buf.create_tag('grid',family='monospace',pixels_above_lines=1,pixels_below_lines=1,
                             wrap_mode=Gtk.WrapMode.NONE,foreground=self.brand.accent)
-        self.buf.create_tag('heading',scale=1.04,weight=700,foreground=self.brand.accent)
-        self.buf.create_tag('code',family='monospace',scale=.93,foreground=self.brand.accent)
+        self.buf.create_tag('heading',scale=1.07,weight=700,foreground=self.brand.accent,pixels_above_lines=9,pixels_below_lines=4)
+        self.buf.create_tag('code',family='monospace',scale=.95,foreground='#c3d9e8',paragraph_background='#1c2127',left_margin=10,pixels_above_lines=2,pixels_below_lines=2)
         self.buf.create_tag('added',foreground='#a3dbad',paragraph_background='#1b3224')
         self.buf.create_tag('removed',foreground='#f3aaa8',paragraph_background='#392323')
         self.buf.create_tag('hunk',foreground='#9fc6f9',paragraph_background='#1f2c3d')
@@ -643,9 +733,21 @@ class LiveView(Gtk.Box):
         self.buf.create_tag('user_first',pixels_above_lines=7)
         self.buf.create_tag('user_last',pixels_below_lines=7)
         self.buf.create_tag('bold',weight=700)
-        self.buf.create_tag('inline',family='monospace',background='#303030',foreground=self.brand.accent)
+        self.buf.create_tag('inline',family='monospace',foreground='#f0cc99',background='#2c2a29')
+        self.buf.create_tag('bullet',foreground=self.brand.accent,weight=700)
+        self.buf.create_tag('gap',scale=.55,pixels_above_lines=1,pixels_below_lines=1)
         self.buf.create_tag('italic',style=Pango.Style.ITALIC)
-        self.buf.create_tag('link',underline=Pango.Underline.SINGLE,foreground=self.brand.accent)
+        self.buf.create_tag('link',underline=Pango.Underline.SINGLE,foreground='#92cafa')
+        self.links = {}
+        link_click = Gtk.GestureClick(button=1)
+        link_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        link_click.connect('pressed',self.link_pressed)
+        link_click.connect('released',self.link_released)
+        self.output.add_controller(link_click)
+        hover = Gtk.EventControllerMotion()
+        hover.connect('motion',self.link_motion)
+        self.output.add_controller(hover)
+        self.pressed_link = self.hover_link = None
         self.buf.create_tag('muted',foreground='#adadad')
         self.meta_tag = self.buf.create_tag('meta',foreground='#a1a4aa',pixels_above_lines=5,pixels_below_lines=5)
         self.scroll = Gtk.ScrolledWindow(child=self.output,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -653,6 +755,7 @@ class LiveView(Gtk.Box):
         self.history = session.scrollback
         self.follow = self.history.position is None
         self.scroll_revision = 0
+        self.wheel_tick = None
         self._updating = False
         self._programmatic_scroll = False
         self.scroll_input_until = 0
@@ -954,6 +1057,7 @@ class LiveView(Gtk.Box):
         return False
 
     def stop(self):
+        self.stop_wheel()
         self.history.position = None if self.follow else self.scroll.get_vadjustment().get_value()
         self.running = False
         if self.repaint_timer:
@@ -1012,6 +1116,8 @@ class LiveView(Gtk.Box):
         self.pill_loader.set_visible(animate and not self.voice.recording)
         self.waveform.set_visible(self.voice.recording)
         self.started_work = (self.started_work or now) if working else 0
+        if not working and self.session.state in ('completed','failed','shell','approval'):
+            self.thinking_info = None
         voice = self.voice.state
         pill = voice or (working or self.sending) and state not in ('approval','failed')
         pill = bool(pill) and not self.session.direct
@@ -1107,24 +1213,52 @@ class LiveView(Gtk.Box):
         self.scroll_frame = 0
         return False
 
+    def stop_wheel(self):
+        if self.wheel_tick is not None:
+            self.remove_tick_callback(self.wheel_tick)
+            self.wheel_tick = None
+
+    def wheel_frame(self,widget,clock):
+        adj = self.scroll.get_vadjustment()
+        if self.running and not self.dragging_scrollbar:
+            phase = min(1,max(0,(clock.get_frame_time()-self.wheel_start)/95000))
+            adj.set_value(self.wheel_target+(self.wheel_from-self.wheel_target)*(1-phase)**3)
+            if phase<1:
+                return True
+            self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
+        self.wheel_tick = None
+        return False
+
     def wheel(self,controller,dx,dy):
         adj = self.scroll.get_vadjustment()
         self.scroll_revision += 1
-        if dy < 0 and adj.get_value()>0:
-            self.follow = False
         if controller.get_unit()!=Gdk.ScrollUnit.WHEEL:
+            self.stop_wheel()
+            if dy<0 and adj.get_value()>0:
+                self.follow = False
             self.scroll_input_until = GLib.get_monotonic_time()+450000
             return False
-        # A physical wheel notch moves one tenth of the grid, as in VTE.
-        step = max(1,self.session.term.get_row_count()//10)
-        height = self.session.term.get_char_height()
-        target = max(0.0,min(max(0.0,adj.get_upper()-adj.get_page_size()),adj.get_value()+dy*step*height))
-        adj.set_value(target)
-        if dy > 0 and target + adj.get_page_size() >= adj.get_upper() - 24:
-            self.follow = True
+        # Accumulate high-speed wheel notches. Touchpads retain GTK inertia.
+        distance = max(1,self.session.term.get_row_count()//10)*self.session.term.get_char_height()
+        limit = max(0.,adj.get_upper()-adj.get_page_size())
+        current = adj.get_value()
+        base = self.wheel_target if self.wheel_tick is not None else current
+        if (base-current)*dy<0:
+            base = current
+        self.wheel_target = max(0.,min(limit,base+dy*distance))
+        self.stop_wheel()
+        if current!=self.wheel_target and self.session.animate and fx.animations(self):
+            self.follow = False
+            self.wheel_from = current
+            self.wheel_start = GLib.get_monotonic_time()
+            self.wheel_tick = self.add_tick_callback(self.wheel_frame)
+        else:
+            self.follow = self.wheel_target>=limit-2
+            adj.set_value(self.wheel_target)
         return True
 
     def page(self,down):
+        self.stop_wheel()
         adj = self.scroll.get_vadjustment()
         self.scroll_revision += 1
         if not down and adj.get_value()>0:
@@ -1218,7 +1352,8 @@ class LiveView(Gtk.Box):
         text,footer,thinking = parse_screen(screen,cursor)
         if not mode and self.incomplete_repaint(text):
             return False
-        self.thinking_info = thinking
+        if thinking or self.session.state!='working':
+            self.thinking_info = thinking
         if footer!=getattr(self,'last_footer',None) or text!=getattr(self,'last_screen',None):
             # Serializing colors is costly. Only do it when the screen text changed.
             self.session.capture_colors()
@@ -1237,7 +1372,7 @@ class LiveView(Gtk.Box):
         if self.brand!=GENERIC:
             history = self.session.scrollback
             if not mode:
-                history.capture(text,cols)
+                self.session.capture_transcript(text)
             # Only reflow the live tail. A frozen prefix ends at a paragraph
             # boundary outside fenced code and survives subsequent repaints.
             key = (cols,history.discarded)
@@ -1292,6 +1427,9 @@ class LiveView(Gtk.Box):
                 self.buf.insert(self.buf.get_end_iter(),'\n')
             else:
                 _,start = self.buf.get_iter_at_line(common)
+                first_changed = start.get_offset()
+                while self.links and next(reversed(self.links))>=first_changed:
+                    self.links.popitem()
                 self.buf.delete(start,self.buf.get_end_iter())
             self.images = [(a,w) for a,w in self.images if not a.get_deleted()]
             for n,line in enumerate(tail):
@@ -1306,7 +1444,7 @@ class LiveView(Gtk.Box):
                         diff = False
                 self.render_states.append((code,diff,user_flags[n]))
                 if n:
-                    self.buf.insert(self.buf.get_end_iter(),'\n')
+                    self.write('\n','gap' if not tail[n-1].strip() and not code else None)
                 if user_flags[n]:
                     first = n==0 or not user_flags[n-1]
                     last = n==len(tail)-1 or not user_flags[n+1]
@@ -1326,7 +1464,7 @@ class LiveView(Gtk.Box):
                 self.fade = self.add_tick_callback(self.brighten)
         self.follow = follow
         if follow:
-            if append and self.session.animate and fx.animations(self):
+            if (append or (common>0 and common>=len(old)-2 and len(lines)>=len(old))) and self.session.animate and fx.animations(self):
                 self.smooth_until = GLib.get_monotonic_time()+150000
                 self.bounds_changed(adj)
             else:
@@ -1428,11 +1566,26 @@ class LiveView(Gtk.Box):
         color = None if code or fence or _PROMPT.match(line.strip()) else status_color(line,self.session.colors)
         start = self.buf.get_char_count()
         self.format_plain(line,code,fence)
+        key = line_key(line)
+        runs = self.session.ansi.get(key) if not code and not fence else None
+        if runs:
+            # Offsets refer to terminal text. Never apply them to a line
+            # whose Markdown delimiters have been replaced by GTK styling.
+            plain = self.buf.get_slice(self.buf.get_iter_at_offset(start),self.buf.get_end_iter(),True)
+            margin = plain.find(key)
+            if margin>=0:
+                for a,b,style in runs:
+                    self.style_range(style,start+margin+a,start+margin+b)
+                return
         if color:
-            tag = self.buf.get_tag_table().lookup('fg'+color)
-            if tag is None:
-                tag = self.buf.create_tag('fg'+color,foreground=color)
-            self.buf.apply_tag(tag,self.buf.get_iter_at_offset(start),self.buf.get_end_iter())
+            self.style_range(color,start,self.buf.get_char_count())
+
+    def style_range(self,style,start,end):
+        name = 'fg'+style if style.startswith('#') else style
+        tag = self.buf.get_tag_table().lookup(name)
+        if tag is None:
+            tag = self.buf.create_tag(name,foreground=style)
+        self.buf.apply_tag(tag,self.buf.get_iter_at_offset(start),self.buf.get_iter_at_offset(end))
 
     def format_plain(self,line,code,fence):
         if not code and _META.match(line.strip()):
@@ -1450,32 +1603,105 @@ class LiveView(Gtk.Box):
         if line.lstrip().startswith('⎿'):
             self.write(line,'muted')
             return
-        heading = re.match(r'^#{1,6} +(.+)',line)
+        heading = re.match(r'^\s*#{1,6} +(.+)',line)
+        start = self.buf.get_char_count()
         if heading:
-            self.write(heading[1].replace('**',''),'heading')
-            return
-        if line.startswith(('- ','* ')):
-            line = '• '+line[2:]
+            line = heading[1]
+        bullet = re.match(r'^(\s*)([-*•]|\d+[.)])\s+(.+)',line)
+        if bullet:
+            self.write(bullet[1]+('•' if len(bullet[2])==1 else bullet[2])+' ','bullet')
+            line = bullet[3]
         if line.startswith('> '):
-            self.write('│  '+line[2:],'muted')
-            return
+            self.write('│  ','bullet')
+            line = line[2:]
         if line.startswith('◇ ') and line.endswith(' ◀') and self.image(line[2:-2]):
             return
         end = 0
         for m in _INLINE.finditer(line):
-            self.write(line[end:m.start()])
+            self.write_urls(line[end:m.start()])
             end = m.end()
             if m[1]:
                 self.write(m[1],'bold')
             elif m[2]:
-                self.write(m[2],'inline')
+                if m[2].startswith(('https://','http://')):
+                    self.write_link(m[2],m[2])
+                else:
+                    self.write(m[2],'inline')
             elif m[3]:
                 self.write(m[3],'italic')
             elif m[4]=='!' and self.image(m[6]):
                 continue
             else:
-                self.write(m[5] or m[6],'link')
-        self.write(line[end:])
+                self.write_link(m[5] or m[6],m[6])
+        self.write_urls(line[end:])
+        if heading:
+            self.buf.apply_tag_by_name('heading',self.buf.get_iter_at_offset(start),self.buf.get_end_iter())
+
+    def write_urls(self,text):
+        end = 0
+        for m in re.finditer(r'https?://[^\s<>"\x60]+',text):
+            url = m[0].rstrip('.,;:!?\'’”')
+            for left,right in (('(',')'),('[',']'),('{','}')):
+                while url.endswith(right) and url.count(right)>url.count(left):
+                    url = url[:-1]
+            self.write(text[end:m.start()])
+            self.write_link(url,url)
+            end = m.start()+len(url)
+        self.write(text[end:])
+
+    def write_link(self,caption,target):
+        try:
+            uri = urlparse(target)
+        except ValueError:
+            return self.write(caption)
+        if ((uri.scheme and (uri.scheme not in ('http','https') or not uri.hostname))
+                or not uri.scheme and (uri.netloc or not uri.path)):
+            return self.write(caption)
+        start = self.buf.get_char_count()
+        self.links[start] = (start+len(caption),target)
+        self.write(caption,'link')
+
+    def link_at(self,x,y):
+        x,y = self.output.window_to_buffer_coords(Gtk.TextWindowType.WIDGET,int(x),int(y))
+        inside,it = self.output.get_iter_at_location(x,y)
+        if not inside or not it.has_tag(self.buf.get_tag_table().lookup('link')):
+            return None
+        pos = it.get_offset()
+        for start in reversed(self.links):
+            if start<=pos:
+                end,uri = self.links[start]
+                return uri if pos<end else None
+
+    def link_motion(self,controller,x,y):
+        uri = self.link_at(x,y)
+        if uri!=self.hover_link:
+            self.hover_link = uri
+            self.output.set_cursor_from_name('pointer' if uri else 'text')
+            self.output.set_tooltip_text(uri)
+
+    def link_pressed(self,gesture,count,x,y):
+        self.pressed_link = self.link_at(x,y) if count==1 else None
+
+    def link_released(self,gesture,count,x,y):
+        uri,self.pressed_link = self.pressed_link,None
+        if uri and self.link_at(x,y)==uri and not self.buf.get_has_selection():
+            self.open_link(uri)
+
+    def open_link(self,target):
+        try:
+            uri = urlparse(target)
+            if uri.scheme in ('http','https') and uri.hostname:
+                Gtk.UriLauncher(uri=target).launch(self.window,None,None)
+                return
+            if not uri.scheme and not uri.netloc:
+                root = self.session.directory().resolve()
+                path = (root/re.sub(r':\d+(?::\d+)?$','',unquote(uri.path))).resolve()
+                if path.is_relative_to(root) and path.is_file():
+                    self.window.show_file(path)
+                    return
+        except (OSError,RuntimeError,ValueError,GLib.Error):
+            pass
+        self.window.notice('Link unavailable. Local links must be files in this project.')
 
     def image(self,url):
         try:
@@ -1535,6 +1761,7 @@ class LiveView(Gtk.Box):
 
     def to_bottom(self):
         if self.running and self.follow:
+            self.stop_wheel()
             self.smooth_until = 0
             # A TextView lays out long transcripts lazily. Targeting the end
             # mark validates the last paragraph before the final frame pin.
@@ -1578,5 +1805,4 @@ class LiveView(Gtk.Box):
         self.window.choose_actions(items,self.session.directory(),review=True)
 
     def read(self):
-        self.window.dismiss_compose()
         self.window.read_response()

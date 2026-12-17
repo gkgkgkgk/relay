@@ -170,6 +170,14 @@ def steps():
         d = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
         if fn == w.find:
             d.get_child().get_first_child().set_text('test')
+        if fn == w.usage:
+            summary = list(d.get_child())[1]
+            for _ in range(80):
+                if len(list(summary))==3:
+                    break
+                yield 25
+            assert len(list(summary))==3 and summary.get_homogeneous()
+            assert summary.get_orientation()==Gtk.Orientation.HORIZONTAL
         d.destroy()
     import chats
     from unittest.mock import patch
@@ -225,6 +233,41 @@ sleep 10
                 assert meta and meta[0].has_tag(view.buf.get_tag_table().lookup('meta'))
             view.refresh()
             if provider=='claude':
+                # A transient missing spinner should neither unpin the pill
+                # nor flag completion. An actual end-of-turn row wins at once.
+                with patch.object(src.term,'get_text_format',return_value='✳ Thinking… (12s)\n❯ ') as grid:
+                    src.update()
+                    assert src.state=='working'
+                    grid.return_value='\n❯ '
+                    src.update()
+                    assert src.state=='working'
+                    grid.return_value='✻ Brewed for 12s\n❯ '
+                    src.update()
+                    assert src.state!='working'
+                with patch.object(w,'visible_text',return_value='## Results\n\n- Read [docs](README.md)\n- Visit https://example.org/path.\n❯ '):
+                    view.refresh()
+                    yield 100
+                    assert len(view.links)==2
+                    with patch.object(view,'open_link') as launched:
+                        for offset,(_,url) in view.links.items():
+                            rc = view.output.get_iter_location(view.buf.get_iter_at_offset(offset))
+                            x,y = view.output.buffer_to_window_coords(Gtk.TextWindowType.WIDGET,rc.x,rc.y)
+                            view.link_pressed(None,1,x+1,y+3)
+                            view.link_released(None,1,x+1,y+3)
+                            launched.assert_called_with(url)
+                    with patch.object(src.term,'feed_child') as feed:
+                        for buf in (view.buf,src.draft):
+                            if buf is src.draft:
+                                buf.set_text('draft selection')
+                            buf.select_range(*buf.get_bounds())
+                            assert w.key(None,Gdk.KEY_c,0,ctrl)
+                            feed.assert_not_called()
+                            buf.place_cursor(buf.get_end_iter())
+                        src.draft.set_text('')
+                        for n in (1,2):
+                            assert w.key(None,Gdk.KEY_c,0,ctrl)
+                            assert feed.call_count==n and feed.call_args.args[0]==b'\x03'
+                view.refresh()
                 # Exercise native interactive surfaces without sending a live approval.
                 with patch.object(w,'visible_text',return_value='Earlier reply\nDo you want to proceed?\n  $ pytest\n❯ 1. Yes\n  2. No') as screen:
                     view.refresh()
@@ -361,6 +404,15 @@ sleep 10
                     assert view.last.endswith('Streaming')
                     yield 200
                     assert adj.get_value()+adj.get_page_size()>=adj.get_upper()-1
+                    from types import SimpleNamespace
+                    wheel = SimpleNamespace(get_unit=lambda:Gdk.ScrollUnit.WHEEL)
+                    bottom = adj.get_value()
+                    view.wheel(wheel,0,-1)
+                    yield 150
+                    assert adj.get_value()<bottom and not view.follow
+                    view.wheel(wheel,0,1)
+                    yield 150
+                    assert view.follow
                     w.key(None,Gdk.KEY_Page_Up,0,0)
                     yield 100
                     pos = adj.get_value()
@@ -544,6 +596,30 @@ sleep 10
             assert w.action_list is not None
             w.remove(src)
             assert not w.action_list and w.active.term.is_sensitive()
+        # Prove that updates larger than a terminal viewport survive in both
+        # VTE scrollback and a verified alternate-screen conversation.
+        lines = [f'Answer line {i:03d}.' for i in range(1,141)]
+        for alternate in (False,True):
+            exe = Path(tmp)/'codex'
+            exe.write_text('#!'+os.environ['SHELL']+'\n'+
+                    ('printf "\\033[?1049h"\n' if alternate else '')+
+                    'printf "› Question\\r\\n"\nwhile [ ! -f "$0.burst" ]; do sleep 0.03; done\n'+
+                    'printf "'+'\\r\\n'.join(lines)+'\\r\\n› "\nsleep 8\n')
+            exe.chmod(0o700)
+            start = Path(str(exe)+'.burst')
+            with patch.object(chats,'live_key',return_value=('codex',str(uuid4()))), patch.object(
+                    chats,'recent_replies',return_value=[('Question','\n'.join(lines))]):
+                w.new(['codex'],cwd=Path(tmp))
+                yield 330
+                assert w.composer and w.composer.brand.provider=='codex'
+                start.touch()
+                for _ in range(60):
+                    yield 35
+                    if w.composer.last.count('Answer line')==140:
+                        break
+                assert w.composer.last.splitlines()[-140:]==lines, (alternate,len(w.composer.last))
+                w.remove(w.active)
+                start.unlink()
     w.new([os.environ['SHELL'],'-c','echo "$ echo relay-run-ok"; sleep 8'],w.path/'bin')
     yield 450
     src = w.active

@@ -322,7 +322,7 @@ def read_agy(home=None, now=None):
                 usage.today_label = f'{d_cnt} chats · {format_count(d_steps)} steps' if d_cnt else 'No activity in 24h'
                 usage.week_label = f'{w_cnt} chats · {format_count(w_steps)} steps' if w_cnt else 'No activity in 7d'
                 usage.total_label = f'{t_cnt} chats · {format_count(t_steps)} steps total' if t_cnt else ''
-                usage.note = 'Lifetime steps for chats active in each period · No local quota data'
+                usage.note = 'Lifetime steps for chats active in each period'
         except (OSError, sqlite3.Error, ValueError):
             pass
     else:

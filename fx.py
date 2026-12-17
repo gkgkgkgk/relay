@@ -61,12 +61,7 @@ def rgb(hexcode):
 
 
 class Loader(Gtk.Widget):
-    """An aurora ring per harness: a blurred glow under a crisp, rotating gradient.
-
-    claude  Ember bloom: a comet ring around a breathing eight-petal spark.
-    codex   Tidal orbit: counter-rotating arcs with a satellite and its wake.
-    agy     Gravity well: tilted orbits with particles drifting upward.
-    """
+    """Harness-specific pixel glyphs over a soft glow."""
     __gtype_name__ = 'RelayLoader'
 
     def __init__(self, provider='terminal', size=26, **kwargs):
@@ -104,83 +99,44 @@ class Loader(Gtk.Widget):
         i = int(u * n)
         return mix(self.colors[i], self.colors[(i + 1) % n], u * n - i)
 
-    def ring(self, cr, cx, cy, r, width, spin, tail=0.82, alpha=1.0):
-        # Cairo has no conic stroke. Short segments with a tapering tail make one.
-        steps = 54
-        for k in range(steps):
-            u = k / steps
-            fade = max(0.0, (u - (1 - tail)) / tail) if tail < 1 else 1.0
-            if fade <= 0:
-                continue
-            a0 = spin + u * 2 * math.pi
-            r_, g, b = self.color(u + spin / (2 * math.pi) * .35)
-            cr.set_source_rgba(r_, g, b, alpha * fade ** 1.6)
-            cr.set_line_width(width * (.45 + .55 * fade))
-            cr.arc(cx, cy, r, a0, a0 + 2 * math.pi / steps + .02)
-            cr.stroke()
-
-    def paint(self, cr, s, t, glow):
-        cx = cy = s / 2
-        p = self.provider
-        cr.set_line_cap(1)
-        if p == 'claude':
-            spin = t * 4.2
-            self.ring(cr, cx, cy, s * .36, s * (.15 if glow else .085), spin)
-            breathe = .5 + .5 * math.sin(t * 3.1)
-            petals = 8
-            cr.save()
-            cr.translate(cx, cy)
-            cr.rotate(-t * 1.3)
-            for i in range(petals):
-                ang = i * 2 * math.pi / petals
-                length = s * (.13 + .07 * breathe * (1 if i % 2 else .6))
-                r_, g, b = self.color(i / petals + t * .1)
-                cr.set_source_rgba(r_, g, b, .95 if not glow else .55)
-                cr.set_line_width(s * (.07 if glow else .05))
-                cr.move_to(math.cos(ang) * s * .03, math.sin(ang) * s * .03)
-                cr.line_to(math.cos(ang) * length, math.sin(ang) * length)
-                cr.stroke()
-            cr.restore()
-        elif p == 'codex':
-            self.ring(cr, cx, cy, s * .38, s * (.14 if glow else .075), t * 3.6, tail=.55)
-            self.ring(cr, cx, cy, s * .24, s * (.12 if glow else .065), -t * 5.4 + 1.7, tail=.45, alpha=.9)
-            for k in range(9):
-                lag = k * .075
-                a = t * 3.6 + 2 * math.pi * .55 - lag
-                x, y = cx + math.cos(a) * s * .38, cy + math.sin(a) * s * .38
-                r_, g, b = self.color(.25 + k * .03)
-                cr.set_source_rgba(r_, g, b, (1 - k / 9) ** 2)
-                cr.arc(x, y, s * (.07 if k == 0 else .045) * (1 - k / 14), 0, 2 * math.pi)
+    def paint(self,cr,s,t,glow):
+        # A nine-cell glyph drawn at device-aligned coordinates. Keep the
+        # soft color underneath, with a crisp square foreground at tab size.
+        n = 9 if s>=22 else 7
+        r = n//2
+        pitch = s/n
+        size = max(1,round(pitch*.76))
+        cr.set_antialias(cairo.ANTIALIAS_NONE)
+        for row in range(n):
+            for col in range(n):
+                x,y = col-r,row-r
+                radius = math.hypot(x,y)
+                phase = math.atan2(y,x)/(2*math.pi)
+                if self.provider=='claude':
+                    # Eight pulsing rays, like the CLI asterisk.
+                    if x*y and abs(x)!=abs(y) or radius>r+.35:
+                        continue
+                    amount = .23+.77*(.5+.5*math.cos(phase*6.28-t*4-radius*.68))**2
+                elif self.provider=='codex':
+                    # A scan around a hexagonal outline and a blinking caret.
+                    if not x and abs(y)<=1:
+                        amount = .5+.45*math.sin(t*5)
+                    elif abs(max(abs(x),.54*abs(x)+abs(y))-r)>.52:
+                        continue
+                    else:
+                        amount = .22+.78*(1-(phase-t*.65)%1)**2
+                else:
+                    # Staggered columns of falling phosphor.
+                    if col%2:
+                        continue
+                    trail = (t*(6+col%3)+col*3.3-row)%n
+                    amount = max(.06,1-trail/(n*.72))**1.6
+                if amount<.04:
+                    continue
+                cr.set_source_rgba(*self.color(.18*t+row/n*.55),amount)
+                side = size+(2 if glow else 0)
+                cr.rectangle(round((col+.5)*pitch-side/2),round((row+.5)*pitch-side/2),side,side)
                 cr.fill()
-            if not glow:
-                pulse = .5 + .5 * math.sin(t * 4)
-                r_, g, b = self.colors[2]
-                cr.set_source_rgba(r_, g, b, .55 + .45 * pulse)
-                cr.arc(cx, cy, s * (.05 + .025 * pulse), 0, 2 * math.pi)
-                cr.fill()
-        elif p == 'agy':
-            for i, tilt in enumerate((0, math.pi / 3, -math.pi / 3)):
-                cr.save()
-                cr.translate(cx, cy)
-                cr.rotate(tilt + t * .5)
-                cr.scale(1, .42)
-                self.ring(cr, 0, 0, s * .38, s * (.16 if glow else .09), t * (3 + i * .7) + i * 2.1, tail=.7,
-                          alpha=.95 - i * .12)
-                cr.restore()
-            for k in range(6):
-                u = (t * .55 + k / 6) % 1
-                x = cx + math.sin(k * 2.4 + t) * s * .2
-                y = cy + s * .36 - u * s * .72
-                r_, g, b = self.color(k / 6)
-                cr.set_source_rgba(r_, g, b, math.sin(u * math.pi) * (.9 if not glow else .5))
-                cr.arc(x, y, s * .045, 0, 2 * math.pi)
-                cr.fill()
-            r_, g, b = self.colors[2]
-            cr.set_source_rgba(r_, g, b, .9)
-            cr.arc(cx, cy, s * .07, 0, 2 * math.pi)
-            cr.fill()
-        else:
-            self.ring(cr, cx, cy, s * .36, s * (.14 if glow else .08), t * 4)
 
     def do_snapshot(self, snapshot):
         s = self.size
@@ -582,6 +538,16 @@ class Liquid(Gtk.Widget):
                 grad.add_color_stop_rgba(i / (n - 1), *c, alpha * lv * (1.6 if glow else 1))
             cr.set_source(grad)
             cr.fill()
+        if not glow:
+            # Dither just the moving edge of the wash, clear of the title.
+            cr.set_antialias(cairo.ANTIALIAS_NONE)
+            for x in range(3,int(w)-2,4):
+                crest = h-3-int((.5+.5*math.sin(x*.065-t*3))*8)
+                for y in range(crest,int(h),4):
+                    if (x//4+y//4)%2==0:
+                        cr.set_source_rgba(*self.colors[1],.23*lv)
+                        cr.rectangle(x,y,2,2)
+                        cr.fill()
         if glow:
             cr.set_line_width(2.4)
             c = self.colors[1]

@@ -31,7 +31,9 @@ def render(nodes, depth=0):
         elif kind == 'list_item':
             s = '  '*max(0,depth-1) + '•  ' + s.rstrip() + '\n'
         elif kind == 'link':
-            s = f'<u>{s}</u>'
+            target = node.get('attrs',{}).get('url','')
+            if target.startswith(('https://','http://')):
+                s = f'<a href="{escape(target,quote=True)}">{s}</a>'
         elif kind == 'table':
             head,body = children
             rows = [[render(c['children']) for c in row['children']] for row in [head,*body['children']]]
