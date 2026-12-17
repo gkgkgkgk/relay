@@ -528,6 +528,101 @@ class Liquid(Gtk.Widget):
         self.paint(snapshot.append_cairo(rect(0, 0, w, h)), w, h, False)
 
 
+class VoiceOrb(Gtk.DrawingArea):
+    """Contours breathe inward while listening and radiate outward during playback."""
+    def __init__(self,provider):
+        super().__init__(content_width=56,content_height=56,can_target=False)
+        self.colors = [rgb(c) for c in PALETTES[provider]]
+        self.state = None
+        self.tick = None
+        self.moving = False
+        self.t = 0
+        self.set_draw_func(self.draw_orb)
+        self.connect('map',self.sync)
+        self.connect('unmap',self.sync)
+
+    def show_state(self,state,animate):
+        moving = animate and state not in ('Muted','Check mic',None)
+        if (self.state,self.moving)!=(state,moving):
+            self.state,self.moving = state,moving
+            self.sync()
+            self.queue_draw()
+
+    def sync(self,*_):
+        if self.get_mapped() and self.moving:
+            if self.tick is None:
+                self.tick = self.add_tick_callback(self.frame)
+        elif self.tick is not None:
+            self.remove_tick_callback(self.tick)
+            self.tick = None
+
+    def frame(self,_,clock):
+        t = clock.get_frame_time()/1e6
+        if t-self.t>=.03:
+            self.t = t
+            self.queue_draw()
+        return True
+
+    def draw_orb(self,area,cr,width,height):
+        cr.translate(width/2,height/2)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if self.state in ('Muted','Check mic'):
+            cr.set_source_rgb(*rgb('#aab2c1' if self.state=='Muted' else '#ffbb79'))
+            cr.set_line_width(1.6)
+            cr.arc(0,0,15,0,math.tau)
+            cr.stroke()
+            cr.move_to(-10,10)
+            cr.line_to(10,-10)
+            cr.stroke()
+            return
+        a,b,c,d = self.colors
+        speaking = self.state=='Speaking'
+        waiting = self.state not in ('Speaking','Listening','Mic on')
+        t = self.t if self.moving else 0
+        phase = t*(5.2 if speaking else 1.9)
+        halo = cairo.RadialGradient(0,0,0,0,0,28)
+        halo.add_color_stop_rgba(0,*c,.55)
+        halo.add_color_stop_rgba(.52,*a,.3)
+        halo.add_color_stop_rgba(1,*a,0)
+        cr.set_source(halo)
+        cr.paint()
+        # Six offset, luminous contours give the sphere depth at small sizes.
+        for k in range(6):
+            u = k/5
+            color = mix(a,d if speaking else b,u)
+            cr.set_source_rgba(*color,.38+.52*u)
+            cr.set_line_width(.85+.35*u)
+            for i in range(65):
+                q = math.tau*i/64
+                wave = math.sin(3*q+phase+u*3)+.6*math.cos(5*q-phase*.82+u*2)
+                r = 11+5*u+(2.5 if speaking else 1.1)*wave+math.sin(phase)
+                cr.line_to(r*math.cos(q),r*math.sin(q))
+            cr.close_path()
+            cr.stroke()
+        if waiting:
+            cr.set_source_rgba(*c,.95)
+            cr.set_line_width(2)
+            cr.arc(0,0,21,phase,phase+1.45)
+            cr.stroke()
+        else:
+            p = (t*(1.25 if speaking else -.52))%1
+            cr.set_source_rgba(*b,.52*(1-p))
+            cr.set_line_width(1)
+            cr.arc(0,0,17+9*p,0,math.tau)
+            cr.stroke()
+        cr.set_source_rgba(.93,1,1,.96)
+        if speaking:
+            cr.set_line_width(1.8)
+            for i in range(-2,3):
+                h = 1+(5-abs(i))*(.5+.5*math.sin(phase*2+i*2))
+                cr.move_to(i*3,-h)
+                cr.line_to(i*3,h)
+                cr.stroke()
+        else:
+            cr.arc(0,0,2.6+.7*math.sin(phase),0,math.tau)
+            cr.fill()
+
+
 class Waveform(Gtk.DrawingArea):
     """The last 36 microphone level samples, oldest at the left."""
     def __init__(self,provider):

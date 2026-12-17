@@ -19,13 +19,38 @@ MAX_SECONDS = 120
 FRAME = RATE*2//40  # 25ms of mono signed 16-bit PCM
 
 
+class Meter:
+    """Display-only 80 Hz high-pass, room floor and compressed RMS."""
+    def __init__(self):
+        self.dc = None
+        self.floor = 7.
+        self.recent = deque(maxlen=80)
+        self.signal = False
+
+    def read(self,pcm):
+        samples = array.array('h',pcm)
+        if not samples:
+            return 0.
+        dc = samples[0] if self.dc is None else self.dc
+        power = 0.
+        for sample in samples:
+            dc += .031*(sample-dc)
+            power += (sample-dc)**2
+        self.dc = dc
+        rms = math.sqrt(power/len(samples))
+        self.recent.append(rms)
+        if len(self.recent)>=20:
+            # Learn from pauses. Limit the rise so continuous quiet speech
+            # doesn't become the new silence baseline.
+            low = sorted(self.recent)[len(self.recent)//8]
+            target = max(7.,min(24.,low*1.4))
+            self.floor += (target-self.floor)*(.045 if target>self.floor else .35)
+        self.signal = rms>max(18.,self.floor*1.6)
+        return min(1.,(math.log10(max(1.,rms/self.floor))/3)**.82)
+
+
 def level(pcm):
-    """Logarithmic RMS, with silence at zero and headroom for quiet mics."""
-    samples = array.array('h',pcm)
-    if not samples:
-        return 0.
-    rms = math.sqrt(sum(x*x for x in samples)/len(samples))
-    return min(1.,max(0.,20*math.log10(max(1,rms)/54)/48))
+    return Meter().read(pcm)
 
 
 def decode(pcm,root):
@@ -152,6 +177,7 @@ class Voice:
     def capture(self,proc,root):
         pcm = bytearray()
         measured = 0
+        meter = Meter()
         envelope = 0.
         worker = None
         next_preview = RATE*2
@@ -167,11 +193,11 @@ class Voice:
                     # PipeWire reads need not end at a sample boundary. Keep
                     # incomplete frames, and smooth in audio time, not UI time.
                     while measured+FRAME<=len(pcm):
-                        value = level(pcm[measured:measured+FRAME])
+                        value = meter.read(pcm[measured:measured+FRAME])
                         measured += FRAME
                         envelope += (value-envelope)*(.82 if value>envelope else .25)
                         self.levels.append(envelope)
-                        if value>.04:
+                        if meter.signal:
                             self.last_signal = self.last_audio
                     if (measured>=next_preview and self.recording and self.last_signal
                             and self.last_audio-self.last_signal<1.2

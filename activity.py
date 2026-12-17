@@ -18,6 +18,23 @@ VOICE_KEYS = {
 }
 
 
+_VOICE_END = re.compile(
+    r'^[^\w>›❯]*(?:stopped voice chat|voice (?:chat|conversation|call) (?:ended|stopped|disconnected))\b',re.I)
+_AGY_CLOCK = re.compile(r'\blive\s+\d+:\d+(?::\d+)?\b',re.I)
+_AGY_KEYS = re.compile(r'\b(?:f6\s+(?:to\s+)?(?:un)?mute|esc\s+(?:to\s+)?hang\s*up)\b',re.I)
+_CODEX_KEYS = re.compile(r'\bf9\s+(?:to\s+)?(?:un)?mute\b',re.I)
+
+
+def voice_end(screen):
+    return next((line.strip() for line in reversed(screen.splitlines()[-12:])
+                 if _VOICE_END.match(line)),None)
+
+
+def voice_control_row(line):
+    return bool(_AGY_CLOCK.search(line) or _AGY_KEYS.search(line) or _CODEX_KEYS.search(line)
+                or re.match(r'^(?:voice\s+[●◉○•]|/voice stop\s*$)',line,re.I))
+
+
 def voice_status(provider,screen):
     """Read live controls, never a past 'conversation started' transcript message."""
     if provider not in VOICE_KEYS:
@@ -25,21 +42,105 @@ def voice_status(provider,screen):
     rows = [line.strip().lower() for line in screen.splitlines() if line.strip()][-7:]
     # Use only the area below the last prompt. Some narrow layouts omit it.
     start = next((i+1 for i in reversed(range(len(rows))) if rows[i][0] in '›❯>'),None)
-    footer = ' '.join(rows[start:] if start is not None else rows[-2:])
+    tail = rows[start:] if start is not None else rows[-2:]
+    # A terminal repaint can leave the old controls above the end event.
+    last_end = next((i for i in reversed(range(len(tail))) if _VOICE_END.match(tail[i])),-1)
+    footer = ' '.join(tail[last_end+1:])
     if provider=='agy':
-        if not (re.search(r'\blive\s+\d+:\d+',footer) and
-                re.search(r'\b(?:f6\s+(?:un)?mute|esc\s+hang up)\b',footer)):
+        if not (_AGY_CLOCK.search(footer) and _AGY_KEYS.search(footer)):
             return None
-    elif not (re.search(r'\bvoice\s+(?:[●◉○•]\s*)?(?:listen|muted|heard|connect|speaking|thinking|live|mic)',footer)
-              or re.search(r'(?:f9\s+(?:un)?mute|(?:un)?mute\s+.*?/voice stop)',footer)
-              or start is not None and '/voice stop' in footer):
+    elif not (re.search(r'\bvoice\s+[●◉○•]\s*(?:listen|muted|heard|connect|speaking|thinking|live|mic)',footer)
+              or _CODEX_KEYS.search(footer) and (start is not None or 'voice' in footer)
+              or start is not None and re.search(r'(?:^|\s)/voice stop$',footer)):
         return None
     if re.search(r'\b(?:muted|unmute)\b',footer):
         return 'Muted'
     for word in ('connecting','speaking','thinking','listening','listen','heard'):
         if re.search(r'\b'+word+r'\b',footer):
             return 'Listening' if word=='listen' else word.capitalize()
-    return 'Live'
+    return 'Mic on' if re.search(r'\bf[69]\s+(?:to\s+)?mute\b',footer) else 'Live'
+
+
+@dataclass
+class VoiceCall:
+    """A native call survives its widgets. Confirm toggles from subsequent PTY frames."""
+    state: str | None = None
+    pending: str | None = None
+    since: float = 0
+    deadline: float = 0
+    paused: bool = False
+    warning: str = ''
+    last_end: str | None = None
+    last_clock: str | None = None
+    stale: str | None = None
+    missing: float | None = None
+
+    @property
+    def label(self):
+        return self.warning or {'start':'Connecting…','mute':'Muting…','unmute':'Unmuting…',
+                                'end':'Ending…'}.get(self.pending,self.state)
+
+    def request(self,action,now,automatic=False):
+        self.pending = action
+        self.deadline = now+3
+        self.warning = ''
+        if action=='start':
+            self.stale = None
+        if action=='mute':
+            self.paused = automatic
+
+    def observe(self,provider,screen,now,obscured=False):
+        live = voice_status(provider,screen)
+        ended = voice_end(screen)
+        clocks = _AGY_CLOCK.findall(screen.lower()) if provider=='agy' and live else []
+        stamp = clocks[-1] if clocks else None
+        stopped = ended and ended!=self.last_end
+        if stopped and (self.state or self.pending=='end'):
+            # AGY prints its stop message *above* the prompt, sometimes
+            # retaining a final timer row underneath it for several frames.
+            self.stale = stamp or self.last_clock
+            live = None
+            obscured = False
+        elif live and self.stale and stamp==self.stale:
+            live = None
+        elif live:
+            self.stale = None
+        if ended or not obscured:
+            self.last_end = ended
+        if live:
+            self.last_clock = stamp
+            if not self.state:
+                self.since = now
+            self.state = live
+            self.missing = None
+            if (self.pending=='start' or self.pending=='mute' and live=='Muted'
+                    or self.pending=='unmute' and live not in ('Muted','Connecting')):
+                self.pending = None
+            if ((live=='Muted' and self.warning=='Mute unconfirmed')
+                    or (live not in ('Muted','Connecting') and self.warning=='Unmute unconfirmed')
+                    or self.warning=='Start unconfirmed'):
+                self.warning = ''
+            if live!='Muted' and self.pending!='mute' and not self.warning:
+                self.paused = False
+        elif self.state and not obscured:
+            if self.missing is None:
+                self.missing = now
+            if stopped or self.pending=='end' or now-self.missing>=1:
+                if self.pending=='end' and not self.stale:
+                    self.stale = self.last_clock
+                self.state = self.pending = None
+                self.paused = False
+                self.warning = ''
+        if self.pending and now>=self.deadline:
+            self.warning = {'mute':'Mute unconfirmed','unmute':'Unmute unconfirmed',
+                            'end':'End unconfirmed','start':'Start unconfirmed'}[self.pending]
+            self.pending = None
+            self.paused = False
+
+    def needs_mute(self):
+        return (self.state not in (None,'Muted','Connecting','Live') and not self.pending
+                and self.warning!='Mute unconfirmed')
+
 
 def foreground(pid):
     stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()

@@ -24,12 +24,12 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, Gio, GLib, Pango, Vte
-from activity import ATTENTION, COLORS, VOICE_KEYS, foreground, infer, voice_status
+from activity import ATTENTION, COLORS, VOICE_KEYS, VoiceCall, foreground, infer, voice_status
 from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.18.0'
+VERSION = '0.19.0'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -108,8 +108,8 @@ class Session:
                                  self.name in ('bash','zsh','sh','fish','dash','nu','ksh'))
         self.draft = Gtk.TextBuffer()
         self.dictation = None
-        self.call = None
-        self.call_pending = 0
+        self.voice_call = VoiceCall()
+        self.voice_check = None
         self.dropped = {}
         self.image_refs = []
         self.read_size = 15
@@ -184,6 +184,51 @@ class Session:
     def screen(self):
         return self.term.get_text_format(Vte.Format.TEXT) or ''
 
+    @property
+    def call(self):
+        return self.voice_call.state
+
+    @property
+    def call_pending(self):
+        return self.voice_call.pending
+
+    def check_voice_soon(self):
+        if self.voice_check is not None:
+            return
+        def check():
+            self.voice_check = None
+            if self in self.window.sessions:
+                if self.update():
+                    self.window.app.refresh()
+                if self.window.active is self and self.window.composer:
+                    self.window.composer.indicator()
+            return False
+        self.voice_check = GLib.timeout_add(80,check)
+
+    def send_voice(self,action,automatic=False):
+        call = self.voice_call
+        call.request(action,time.monotonic(),automatic)
+        key = 'mute' if action=='unmute' else action
+        self.term.feed_child(VOICE_KEYS[self.brand.provider][key])
+        self.check_voice_soon()
+
+    def mute_background(self):
+        # F6 also *starts* AGY voice. Never toggle from a cached status, a
+        # historical scroll position, or while a previous key is outstanding.
+        call = self.voice_call
+        if not call.needs_mute() or not self.agent_active():
+            return
+        adj = self.term.get_vadjustment()
+        if adj.get_value()+adj.get_page_size()<adj.get_upper()-.5:
+            return
+        screen = self.screen()
+        if (self.direct or self.sending or self.state=='approval' or approvals.parse(screen)
+                or agy_prompt.needs_terminal(screen)):
+            return
+        live = voice_status(self.brand.provider,screen)
+        if live and live not in ('Muted','Connecting','Live'):
+            self.send_voice('mute',automatic=True)
+
     def cursor_line(self):
         t = self.term
         col,row = t.get_cursor_position()
@@ -250,6 +295,8 @@ class Session:
         if not self.pid:
             return
         if self.brand:
+            if self.call_pending or self.call:
+                self.check_voice_soon()
             if (self.window.active is not self or not self.window.composer) and not self.direct:
                 screen = t.get_text_format(Vte.Format.TEXT) or ''
                 if self.state!='approval' and not agy_prompt.needs_terminal(screen):
@@ -346,6 +393,7 @@ class Session:
 
     def exited(self, term, status):
         self.pid = None
+        self.voice_call = VoiceCall()
         if self not in self.window.sessions:
             return
         if self.argv:
@@ -384,7 +432,7 @@ class Session:
         if not self.pid:
             return False
         old = self.name, self.state
-        old_call = self.call
+        old_call = self.voice_call.label
         try:
             name, agent = foreground(self.pid)
             self.name = agent or name
@@ -400,12 +448,12 @@ class Session:
                 screen = (t.get_text_format(Vte.Format.TEXT) or '') if at_bottom else ''
                 state = 'approval' if agent=='Antigravity' and agy_prompt.needs_terminal(screen) else infer(screen)
         if not agent or self.name!=old[0]:
-            self.call = None
-            self.call_pending = 0
-        if agent and at_bottom and self.brand and not self.direct and state!='approval':
-            self.call = voice_status(self.brand.provider,screen)
-            if self.call!=old_call:
-                self.call_pending = 0
+            self.voice_call = VoiceCall()
+        if agent and self.brand and self.brand.provider in VOICE_KEYS:
+            self.voice_call.observe(self.brand.provider,screen,time.monotonic(),
+                                    not at_bottom or self.direct or state=='approval')
+            if self.window.active is not self or not self.window.is_active():
+                self.mute_background()
         if agent and self.name != old[0]:
             self.explicit = None
         try:
@@ -463,7 +511,7 @@ class Session:
         elif self.state=='working' and self.settle is not None:
             GLib.source_remove(self.settle)
             self.settle = None
-        return menu_changed or old_call!=self.call or old != (self.name, self.state)
+        return menu_changed or old_call!=self.voice_call.label or old != (self.name, self.state)
 
     def row(self, subtitle=False):
         row = box(spacing=9)
@@ -496,8 +544,14 @@ class Session:
             row.append(label(self.state,'small'))
         elif self.state=='unknown' and subtitle:
             row.append(label('Unknown','small'))
-        if self.call:
-            row.append(Gtk.Image(file=str(ROOT/'icons/voice.svg'),tooltip_text='Voice · '+self.call))
+        if self.call or self.call_pending:
+            muted = self.call=='Muted'
+            badge = Gtk.Image(file=str(ROOT/'icons'/('mic-muted.svg' if muted else 'voice.svg')))
+            badge.set_tooltip_text('Voice · '+self.voice_call.label)
+            row.append(badge)
+            away = self.window.active is not self or not self.window.is_active()
+            if self.voice_call.warning or (away and not muted and not self.call_pending):
+                row.append(label('Check mic','voice-warning'))
         if self.unread and self.state not in ATTENTION:
             row.append(fx.unread_mark(brand.accent if brand else self.window.accent))
         return row
@@ -672,6 +726,8 @@ class Project(Gtk.ApplicationWindow):
             self.new()
 
     def focus_changed(self,*_):
+        if not self.is_active() and self.active:
+            self.active.mute_background()
         if not self.is_active() and self.composer and self.composer.voice.recording:
             self.composer.voice.stop()
         if self.is_active():
@@ -954,6 +1010,8 @@ class Project(Gtk.ApplicationWindow):
             if had_unread:
                 self.app.refresh()
             return
+        if self.active:
+            self.active.mute_background()
         self.dismiss_layers()
         self.active = s
         s.unread = False
@@ -1832,6 +1890,8 @@ class Project(Gtk.ApplicationWindow):
             return True
         def close(choice):
             if choice == 1:
+                if self.active:
+                    self.active.mute_background()
                 self.hide()
                 self.app.refresh()
             elif choice == 2:
@@ -2304,12 +2364,17 @@ class Project(Gtk.ApplicationWindow):
                 or s.brand!=view.brand or s.call_pending):
             return
         provider = s.brand.provider
+        adj = s.term.get_vadjustment()
+        if adj.get_value()+adj.get_page_size()<adj.get_upper()-.5:
+            self.notice('Scroll to the current prompt to use voice controls.')
+            return
         screen = s.screen()
         if approvals.parse(screen) or s.state=='approval':
             self.notice('Answer the current prompt before using voice controls.')
             return
         live = voice_status(provider,screen)
-        if bool(live)!=(action!='start'):
+        if (bool(live)!=(action!='start') or bool(s.call)!=bool(live)
+                or action=='mute' and (s.call=='Muted')!=(live=='Muted')):
             self.notice('Voice controls changed. Check the current call status.')
             return
         if action=='start' and (s.draft.get_char_count() or s.dropped or view.attachments.pending
@@ -2318,21 +2383,11 @@ class Project(Gtk.ApplicationWindow):
             return
         # Only forward the requested key to the verified foreground process.
         # Never retry a toggle automatically, as that could reopen a microphone.
-        s.term.feed_child(VOICE_KEYS[provider][action])
-        s.call_pending = token = GLib.get_monotonic_time()
+        if action=='mute' and live=='Muted':
+            action = 'unmute'
+        s.send_voice(action)
         view.indicator()
-        def check():
-            if s.call_pending!=token or s not in self.sessions:
-                return False
-            s.call_pending = 0
-            if s.update():
-                self.app.refresh()
-            if self.composer and self.active is s:
-                self.composer.indicator()
-                if action=='start' and not s.call:
-                    self.notice('Voice unconfirmed. Check the CLI for availability or use /voice stop.')
-            return False
-        GLib.timeout_add(3000 if action=='start' else 450,check)
+        self.app.refresh()
 
     def stop_live(self):
         s = self.active

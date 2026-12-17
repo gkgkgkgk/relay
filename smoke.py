@@ -275,10 +275,12 @@ sleep 10
             assert 'terminal redraw' in view.last and 'echo hello' not in view.last
             if provider in ('agy','codex'):
                 codex = provider=='codex'
+                transcript = src.screen().rstrip()+'\n'
                 prompt = '› ' if codex else '> '
                 live = ('voice ● listen    f9 mute   /voice stop' if codex else
                         'Live 00:01 · listening · f6 mute · esc hang up')
-                with patch.object(src.term,'get_text_format',return_value=prompt) as screen, \
+                with patch.object(w,'is_active',return_value=True) as focused, \
+                     patch.object(src.term,'get_text_format',return_value=prompt) as screen, \
                      patch.object(src.term,'feed_child') as feed,patch.object(src,'cursor_line',return_value=(2,prompt)):
                     assert view.call_start.get_visible()
                     view.call_start.emit('clicked')
@@ -288,14 +290,54 @@ sleep 10
                     view.indicator()
                     assert view.call_bar.get_visible() and not view.mic.get_sensitive()
                     assert src.call=='Listening' and not src.call_pending
-                    view.call_mute.emit('clicked')
+                    assert view.orb.state=='Listening' and not view.call_start.get_visible()
+                    if not codex:
+                        screen.return_value = screen.return_value.replace('listening','speaking')
+                        src.update()
+                        view.indicator()
+                        assert view.orb.state=='Speaking'
+                    yield 170
+                    if os.environ.get('SHOT'):
+                        subprocess.run([os.environ['SHOT'],'-window','root',f'/tmp/relay-call-{provider}.png'],check=True)
+                    if codex:
+                        focused.return_value = False
+                        w.focus_changed()
+                    else:
+                        w.select(w.sessions[1])
+                        assert not view.running
+                    src.update()
+                    assert feed.call_count==2 and src.call_pending=='mute'
                     feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
-                    screen.return_value = prompt+'\n'+live.replace('mute','unmute')
+                    screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
+                    src.update()
+                    assert src.call=='Muted' and src.voice_call.paused
+                    if codex:
+                        focused.return_value = True
+                        w.focus_changed()
+                    else:
+                        w.select(src)
+                        view = w.composer
                     src.update()
                     view.indicator()
-                    assert src.call=='Muted'
+                    assert feed.call_count==2 and view.orb.state=='Muted'
+                    assert view.call_label.get_text()=='Muted on switch'
+                    if os.environ.get('SHOT') and not codex:
+                        yield 140
+                        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-call-muted.png'],check=True)
+                    view.call_mute.emit('clicked')
+                    screen.return_value = prompt+'\n'+live
+                    src.update()
+                    view.indicator()
+                    assert feed.call_count==3 and src.call=='Listening'
                     view.call_bar.get_last_child().emit('clicked')
                     feed.assert_called_with(b'\x1b[19~' if codex else b'\x1b')
+                    assert view.call_label.get_text()=='Ending…'
+                    if not codex:
+                        screen.return_value = '🎤 Stopped voice chat · 00:01\n'+prompt+'\n'+live
+                        src.update()
+                        src.update()
+                        view.indicator()
+                        assert not src.call and not view.call_bar.get_visible()
                 src.update()
                 view.indicator()
                 assert not src.call and not view.call_bar.get_visible()

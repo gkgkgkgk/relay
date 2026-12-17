@@ -60,7 +60,9 @@ The **microphone** or **Ctrl Shift D** toggles local dictation in every agent vi
 
 PipeWire captures mono audio. The bundled whisper.cpp English tiny model runs locally. Set `RELAY_VOICE_MODEL` to use another compatible model. Relay removes temporary WAVs after processing. Only the text you submit goes to your agent.
 
-The separate **sound bars** button appears with an empty draft for harnesses with two-way voice. It invokes the CLI's native call in the current session. Your provider handles the microphone, playback, access and any usage charges. Native calls can remain active in a background tab. Check the voice marker on the tab and use the call controls to end the call before leaving it unattended.
+The **phone plus** button appears with an empty draft for harnesses with two-way voice. It starts the CLI's native call in the current session. Your provider handles the microphone, playback, access and any usage charges. The call bar shows the provider, elapsed time since detection, mute and hangup. The orb follows the CLI's reported state. It breathes while listening, pulses outward while speaking and stops when muted. Relay doesn't open a second audio stream for the animation.
+
+Switching tabs, hiding a project or leaving its window asks the CLI to mute the outgoing call. The call stays connected. A crossed-out microphone on the tab means the CLI confirmed mute. **Unmute** explicitly when you return. A pending change or **Check mic** means silence isn't confirmed. Relay won't blindly repeat a toggle or change the system microphone. If a menu obscures the controls, check that call before speaking privately.
 
 | Harness | Start or end | Mute or unmute |
 | --- | --- | --- |
