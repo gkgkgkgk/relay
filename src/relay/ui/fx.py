@@ -4,9 +4,9 @@ Nothing here reads terminal content. Every animation follows the frame clock and
 stops when GTK animations are disabled or the widget is unmapped.
 """
 from functools import lru_cache
-from pathlib import Path
 import math
 import os
+import random
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Gsk', '4.0')
@@ -14,6 +14,7 @@ gi.require_version('Graphene', '1.0')
 gi.require_foreign("cairo")
 import cairo
 from gi.repository import Gtk, Gdk, Gsk, GLib, Graphene, GdkPixbuf
+from relay import ICONS
 
 
 def icon_control(button, compact=False):
@@ -175,7 +176,7 @@ class Loader(Gtk.Widget):
 @lru_cache(maxsize=48)
 def _project_texture(accent):
     # The bare mark, drawn in the project's accent. The tiled relay.svg is for launchers.
-    svg = (Path(__file__).parent/'icons/relay-mark.svg').read_text()
+    svg = (ICONS/'relay-mark.svg').read_text()
     svg = svg.replace('fill="#fdf1db"',f'fill="{accent}"')
     loader = GdkPixbuf.PixbufLoader.new_with_type('svg')
     loader.set_size(64,64)
@@ -550,29 +551,83 @@ class Liquid(Gtk.Widget):
         self.paint(snapshot.append_cairo(rect(0, 0, w, h)), w, h, False)
 
 
+# Weights: (speaking, waiting, muted, check mic). Listening and "Mic on" are all zero.
+_ORB_WEIGHTS = {'Speaking':(1,0,0,0),'Listening':(0,0,0,0),'Mic on':(0,0,0,0),
+                'Muted':(0,0,1,0),'Check mic':(0,0,0,1)}
+
+
+def orb_weights(state):
+    """Thinking, Connecting, Heard, Live and pending labels all wait on the provider."""
+    return _ORB_WEIGHTS.get(state,(0,1,0,0))
+
+
+class Blend:
+    """An eased crossfade between weight vectors.
+
+    Retargeting mid-flight starts from the current blended position, so a
+    reversal never jumps."""
+    def __init__(self,weights,duration=.4):
+        self.origin = self.goal = tuple(weights)
+        self.start = 0.0
+        self.duration = duration
+
+    def value(self,now):
+        p = 1.0 if self.duration<=0 else min(1.0,max(0.0,(now-self.start)/self.duration))
+        e = smooth(p)
+        return tuple(a+(b-a)*e for a,b in zip(self.origin,self.goal))
+
+    def active(self,now):
+        return self.origin!=self.goal and now<self.start+self.duration
+
+    def retarget(self,weights,now,animate=True):
+        weights = tuple(weights)
+        if weights==self.goal:
+            return False
+        self.origin = self.value(now) if animate else weights
+        self.goal = weights
+        self.start = now
+        return True
+
+
 class VoiceOrb(Gtk.DrawingArea):
-    """Contours breathe inward while listening and radiate outward during playback."""
+    """Contours breathe inward while listening and radiate outward during playback.
+
+    Every visual parameter is a function of blended state weights, and phases
+    integrate speed over time, so states morph into each other without a cut."""
     def __init__(self,provider):
         super().__init__(content_width=56,content_height=56,can_target=False)
         self.colors = [rgb(c) for c in PALETTES[provider]]
         self.state = None
+        self.blend = Blend(orb_weights(None))
         self.tick = None
         self.moving = False
-        self.t = 0
+        self.t = None
+        self.phase = 0.0
+        self.ring = 0.0
         self.set_draw_func(self.draw_orb)
         self.connect('map',self.sync)
         self.connect('unmap',self.sync)
 
+    @staticmethod
+    def now():
+        return GLib.get_monotonic_time()/1e6
+
     def show_state(self,state,animate):
         moving = animate and state not in ('Muted','Check mic',None)
-        if (self.state,self.moving)!=(state,moving):
+        changed = state!=self.state
+        if changed:
+            # A hidden call bar has nothing to morph from.
+            self.blend.retarget(orb_weights(state),self.now(),animate and self.state is not None
+                                and self.get_mapped())
+        if changed or moving!=self.moving:
             self.state,self.moving = state,moving
             self.sync()
             self.queue_draw()
 
     def sync(self,*_):
-        if self.get_mapped() and self.moving:
+        if self.get_mapped() and (self.moving or self.blend.active(self.now())):
             if self.tick is None:
+                self.t = None
                 self.tick = self.add_tick_callback(self.frame)
         elif self.tick is not None:
             self.remove_tick_callback(self.tick)
@@ -580,69 +635,167 @@ class VoiceOrb(Gtk.DrawingArea):
 
     def frame(self,_,clock):
         t = clock.get_frame_time()/1e6
-        if t-self.t>=.03:
+        if self.t is None:
             self.t = t
+        dt = t-self.t
+        if dt>=.03:
+            self.t = t
+            s = self.blend.value(t)[0]
+            dt = min(dt,.1)
+            # Integrate, so a speed change never jumps the contours or the ring.
+            self.phase += dt*(1.9+3.3*s)
+            self.ring += dt*(-.52+1.77*s)
             self.queue_draw()
+        if not self.moving and not self.blend.active(t):
+            self.tick = None
+            self.queue_draw()
+            return False
         return True
 
     def draw_orb(self,area,cr,width,height):
         cr.translate(width/2,height/2)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        if self.state in ('Muted','Check mic'):
-            cr.set_source_rgb(*rgb('#aab2c1' if self.state=='Muted' else '#ffbb79'))
+        s,w,m,k = self.blend.value(self.now())
+        quiet = min(1.0,m+k)
+        live = 1-quiet
+        phase = self.phase
+        if live>.002:
+            a,b,c,d = self.colors
+            halo = cairo.RadialGradient(0,0,0,0,0,28)
+            halo.add_color_stop_rgba(0,*c,.55*live)
+            halo.add_color_stop_rgba(.52,*a,.3*live)
+            halo.add_color_stop_rgba(1,*a,0)
+            cr.set_source(halo)
+            cr.paint()
+            outer = mix(b,d,s)
+            amp = 1.1+1.4*s
+            # Six offset, luminous contours give the sphere depth at small sizes.
+            for j in range(6):
+                u = j/5
+                cr.set_source_rgba(*mix(a,outer,u),(.38+.52*u)*live)
+                cr.set_line_width(.85+.35*u)
+                for i in range(65):
+                    q = math.tau*i/64
+                    wave = math.sin(3*q+phase+u*3)+.6*math.cos(5*q-phase*.82+u*2)
+                    r = 11+5*u+amp*wave+math.sin(phase)
+                    cr.line_to(r*math.cos(q),r*math.sin(q))
+                cr.close_path()
+                cr.stroke()
+            if w>.002:
+                cr.set_source_rgba(*c,.95*w*live)
+                cr.set_line_width(2)
+                cr.arc(0,0,21,phase,phase+1.45)
+                cr.stroke()
+            if w<.998:
+                p = self.ring%1
+                cr.set_source_rgba(*b,.52*(1-p)*(1-w)*live)
+                cr.set_line_width(1)
+                cr.arc(0,0,17+9*p,0,math.tau)
+                cr.stroke()
+            # The dot opens into five level bars as playback starts.
+            cr.set_source_rgba(.93,1,1,.96*live)
+            dot = (2.6+.7*math.sin(phase))*(1-s)
+            if dot>.05:
+                cr.arc(0,0,dot,0,math.tau)
+                cr.fill()
+            if s>.002:
+                cr.set_line_width(1.8*min(1,.4+s))
+                for i in range(-2,3):
+                    h = s*(1+(5-abs(i))*(.5+.5*math.sin(phase*2+i*2)))
+                    cr.move_to(i*3*s,-h)
+                    cr.line_to(i*3*s,h)
+                    cr.stroke()
+        if quiet>.002:
+            tone = mix(rgb('#aab2c1'),rgb('#ffbb79'),k/(m+k) if m+k else 0)
+            cr.set_source_rgba(*tone,quiet)
             cr.set_line_width(1.6)
             cr.arc(0,0,15,0,math.tau)
             cr.stroke()
+            # The slash draws itself in as the call goes quiet.
             cr.move_to(-10,10)
-            cr.line_to(10,-10)
+            cr.line_to(-10+20*quiet,10-20*quiet)
             cr.stroke()
+
+
+_GLYPHS = 'abcdefghijklmnopqrstuvwxyz'
+
+
+def scramble_text(old,new,p,pick):
+    """The frame of a rescramble from `old` to `new` at progress p in [0,1].
+
+    Characters flip to random glyphs in a wave, then settle left to right.
+    The length eases between the two words, trimming or growing at the end."""
+    if p>=1:
+        return new
+    if p<=0:
+        return old
+    n = max(len(old),len(new),1)
+    size = round(len(old)+(len(new)-len(old))*smooth(p))
+    out = []
+    for i in range(size):
+        flip = .3*i/n
+        settle = .35+.65*(i+1)/n
+        if i<len(new) and p>=settle:
+            out.append(new[i])
+        elif i<len(old) and p<flip:
+            out.append(old[i])
+        else:
+            target = new[i] if i<len(new) else old[i] if i<len(old) else 'a'
+            out.append(' ' if target==' ' else pick(target))
+    return ''.join(out)
+
+
+def _glyph(target):
+    ch = random.choice(_GLYPHS)
+    return ch.upper() if target.isupper() else ch
+
+
+class Scramble:
+    """Retitles a label by rescrambling its letters into the new word."""
+    DURATION = .36
+
+    def __init__(self,label):
+        self.label = label
+        self.target = label.get_text()
+        self.source = ''
+        self.start = 0.0
+        self.last = 0.0
+        self.tick = None
+        label.connect('unmap',lambda *_: self.finish())
+
+    def set_text(self,text,animate=True):
+        if text==self.target:
             return
-        a,b,c,d = self.colors
-        speaking = self.state=='Speaking'
-        waiting = self.state not in ('Speaking','Listening','Mic on')
-        t = self.t if self.moving else 0
-        phase = t*(5.2 if speaking else 1.9)
-        halo = cairo.RadialGradient(0,0,0,0,0,28)
-        halo.add_color_stop_rgba(0,*c,.55)
-        halo.add_color_stop_rgba(.52,*a,.3)
-        halo.add_color_stop_rgba(1,*a,0)
-        cr.set_source(halo)
-        cr.paint()
-        # Six offset, luminous contours give the sphere depth at small sizes.
-        for k in range(6):
-            u = k/5
-            color = mix(a,d if speaking else b,u)
-            cr.set_source_rgba(*color,.38+.52*u)
-            cr.set_line_width(.85+.35*u)
-            for i in range(65):
-                q = math.tau*i/64
-                wave = math.sin(3*q+phase+u*3)+.6*math.cos(5*q-phase*.82+u*2)
-                r = 11+5*u+(2.5 if speaking else 1.1)*wave+math.sin(phase)
-                cr.line_to(r*math.cos(q),r*math.sin(q))
-            cr.close_path()
-            cr.stroke()
-        if waiting:
-            cr.set_source_rgba(*c,.95)
-            cr.set_line_width(2)
-            cr.arc(0,0,21,phase,phase+1.45)
-            cr.stroke()
-        else:
-            p = (t*(1.25 if speaking else -.52))%1
-            cr.set_source_rgba(*b,.52*(1-p))
-            cr.set_line_width(1)
-            cr.arc(0,0,17+9*p,0,math.tau)
-            cr.stroke()
-        cr.set_source_rgba(.93,1,1,.96)
-        if speaking:
-            cr.set_line_width(1.8)
-            for i in range(-2,3):
-                h = 1+(5-abs(i))*(.5+.5*math.sin(phase*2+i*2))
-                cr.move_to(i*3,-h)
-                cr.line_to(i*3,h)
-                cr.stroke()
-        else:
-            cr.arc(0,0,2.6+.7*math.sin(phase),0,math.tau)
-            cr.fill()
+        shown = self.label.get_text()
+        self.target = text
+        if not (animate and shown and self.label.get_mapped() and animations(self.label)):
+            self.finish()
+            return
+        # Restart from whatever is on screen, even mid-scramble.
+        self.source = shown
+        self.start = self.last = GLib.get_monotonic_time()/1e6
+        if self.tick is None:
+            self.tick = self.label.add_tick_callback(self.frame)
+
+    def frame(self,_,clock):
+        now = clock.get_frame_time()/1e6
+        p = (now-self.start)/self.DURATION
+        if p>=1:
+            self.tick = None
+            self.label.set_text(self.target)
+            return False
+        # Change glyphs at a readable rate rather than every frame.
+        if now-self.last>=.045:
+            self.last = now
+            self.label.set_text(scramble_text(self.source,self.target,p,_glyph))
+        return True
+
+    def finish(self):
+        if self.tick is not None:
+            self.label.remove_tick_callback(self.tick)
+            self.tick = None
+        if self.label.get_text()!=self.target:
+            self.label.set_text(self.target)
 
 
 class Waveform(Gtk.DrawingArea):

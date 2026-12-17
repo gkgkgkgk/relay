@@ -7,8 +7,8 @@ import tempfile
 import gi
 gi.require_version('Gtk','4.0')
 from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf
-from preview import IMAGES
-import fx
+from relay.ui.preview import IMAGES
+from relay.ui import fx
 
 _WORKERS = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-attachment')
 _LIMIT = 20_000_000

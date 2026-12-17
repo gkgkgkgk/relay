@@ -1,5 +1,5 @@
 import unittest
-from interface import prompt_value,response,Scrollback
+from relay.agents.parsing import prompt_value,response,Scrollback
 
 
 class AgentPresentation(unittest.TestCase):
@@ -29,7 +29,7 @@ class AgentPresentation(unittest.TestCase):
         self.assertEqual(h.update('three\nfour\nchanged',60),'one\nthree\nfour\nchanged')
 
     def test_attachment_echo_wrap(self):
-        from interface import echoed,mask_images
+        from relay.agents.parsing import echoed,mask_images
         ref = '"/tmp/relay/image.png"'
         screen = '› Look at "/tmp/relay/\n  image.png"\n? for shortcuts'
         cursor = (12,'  image.png"')
@@ -43,7 +43,7 @@ class AgentPresentation(unittest.TestCase):
         self.assertIsNone(prompt_value('Select login method:\n> Google\n↑/↓ Navigate · enter select',(2,'> Google')))
 
     def test_thinking_line_hidden_and_parsed(self):
-        from interface import parse_screen
+        from relay.agents.parsing import parse_screen
         for screen, exp_time, exp_tok in [
             ('Answer so far\n✽ Fermenting… (esc to interrupt · 1m 23s · ↓ 4.2k tokens)\n❯ ', '1m 23s', '4.2k tokens'),
             ('Answer so far\n• Working (12s • esc to interrupt)\n› ', '12s', ''),
@@ -56,8 +56,8 @@ class AgentPresentation(unittest.TestCase):
             self.assertEqual(info.tokens, exp_tok)
 
     def test_claude_spinner_frames_and_embedded_stop_hint(self):
-        from activity import infer
-        from interface import parse_screen
+        from relay.agents.activity import infer
+        from relay.agents.parsing import parse_screen
         controls = ('\n          ◐ medium · /effort\n──────────\n❯ \n──────────'
                     '\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents')
         self.assertEqual(infer('Answer'+controls),'working')
@@ -78,7 +78,7 @@ class AgentPresentation(unittest.TestCase):
         self.assertEqual(infer(text),'unknown')
 
     def test_reflow_prose_preserves_structure_and_colors(self):
-        from interface import reflow_prose, line_key
+        from relay.agents.parsing import reflow_prose, line_key
         wrapped = (
             'This is a long sentence that was hard-wrapped by the terminal right in the\n'
             'middle of a phrase so it looks jagged.\n'
@@ -102,14 +102,14 @@ class AgentPresentation(unittest.TestCase):
         )
 
     def test_multiline_echoed_and_paste_chip(self):
-        from interface import echoed
+        from relay.agents.parsing import echoed
         draft = 'First line\nSecond line\nThird line'
         self.assertTrue(echoed('❯ First line\n  Second line\n  Third line\n? for shortcuts', (12, '  Third line'), draft))
         self.assertTrue(echoed('❯ [Pasted text #1 +3 lines]\n? for shortcuts', (26, '❯ [Pasted text #1 +3 lines]'), draft))
         self.assertFalse(echoed('❯ Something else\n? for shortcuts', (16, '❯ Something else'), draft))
 
     def test_colors_and_backgrounds(self):
-        from interface import line_styles
+        from relay.agents.parsing import line_styles
         html = (
             '<pre><font color="#b52a2a">You&#39;ve hit your usage limit</font>\n'
             '<span style="background-color:#2a2d34">multiline prompt line 2</span></pre>'
@@ -120,7 +120,7 @@ class AgentPresentation(unittest.TestCase):
 
 class ReadingTests(unittest.TestCase):
     def test_intentional_breaks_and_list_boundaries(self):
-        from interface import reflow_prose
+        from relay.agents.parsing import reflow_prose
         for text in ('We should keep this clause exactly as written\nand leave its newline in place.',
                      'Some lines include more than seventy-six characters but still finish before the edge.\nNext sentence.',
                      'Make this line an explicit line break that is nearly at the right border.  \nNext line',
@@ -151,7 +151,7 @@ class CodexRecovery(unittest.TestCase):
 
 class InlineCodeAndColors(unittest.TestCase):
     def test_preserves_native_emphasis_without_coloring_whole_sentence(self):
-        from interface import line_styles
+        from relay.agents.parsing import line_styles
         spans = {}
         line = 'All tests passed in 2s'
         fg,_ = line_styles('<pre>• All <b>tests</b> <font color="#75d6ac">passed</font> in 2s</pre>',spans)
@@ -159,23 +159,23 @@ class InlineCodeAndColors(unittest.TestCase):
         self.assertEqual(spans[line],[(4,9,'bold'),(10,16,'#75d6ac')])
 
     def test_web_links_in_reader_escape_attributes(self):
-        from preview import markdown,render
+        from relay.ui.preview import markdown,render
         markup = render(markdown('[Guide](https://example.org/?a=1&b=2)'))
         self.assertIn('<a href="https://example.org/?a=1&amp;b=2">Guide</a>',markup)
         self.assertNotIn('href=',render(markdown('[Bad](javascript:example)')))
 
 class StreamingLayout(unittest.TestCase):
     def test_explicit_break_survives_screen_parsing(self):
-        from interface import reflow_prose
+        from relay.agents.parsing import reflow_prose
         line = 'A Markdown paragraph with an explicit break at the right edge of this row.'
         self.assertEqual(reflow_prose(response(line+'  \nnext line\n› '),80),line+'  \nnext line')
 
     def test_link_wraps_without_spaces(self):
-        from interface import reflow_prose
+        from relay.agents.parsing import reflow_prose
         first = 'https://example.org/articles/'+'a'*51
         self.assertEqual(reflow_prose(first+'\n/second',len(first)),first+'/second')
 
     def test_previous_claude_completion_does_not_end_a_new_turn(self):
-        from interface import finished_turn
+        from relay.agents.parsing import finished_turn
         self.assertFalse(finished_turn('✻ Brewed for 1s\n❯ Next task\n❯ '))
         self.assertTrue(finished_turn('❯ Next task\n✻ Brewed for 1s\n❯ '))

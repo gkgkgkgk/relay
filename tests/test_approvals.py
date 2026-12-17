@@ -1,5 +1,5 @@
 import unittest
-import approvals
+from relay.agents import approvals
 
 CLAUDE = """
 ⏺ I'll clean the build directory.
@@ -72,7 +72,7 @@ class Approvals(unittest.TestCase):
         self.assertIsNone(approvals.parse('nothing here'))
 
     def test_activity_detects_framed_and_plain_menus(self):
-        from activity import infer
+        from relay.agents.activity import infer
         self.assertEqual(infer(CLAUDE), 'approval')
         self.assertEqual(infer(CODEX), 'approval')
         self.assertEqual(infer(REPLY), 'unknown')
@@ -82,7 +82,7 @@ class Approvals(unittest.TestCase):
         self.assertEqual(infer('• Working (12s • esc to interrupt)'), 'working')
 
     def test_cancellation_hints_are_not_always_activity(self):
-        from activity import infer
+        from relay.agents.activity import infer
         self.assertEqual(infer(CODEX+'\n› '),'unknown')
         self.assertEqual(infer('Select model\n❯ 1. Opus\n  2. Sonnet\nEsc to cancel'),'unknown')
         self.assertEqual(infer('You can press Esc to cancel the menu.\n❯ '),'unknown')
@@ -91,7 +91,7 @@ class Approvals(unittest.TestCase):
         self.assertEqual(infer('ctrl+c to stop · 7s'),'working')
 
     def test_completed_unnumbered_choices_do_not_return(self):
-        from activity import infer
+        from relay.agents.activity import infer
         for popup in ('Allow action?\n❯ Yes\n  No\nEsc to cancel',
                       'Pick options\n❯ [x] One\n  [ ] Two\nEnter to confirm'):
             self.assertIsNotNone(approvals.parse(popup))

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-import chats
+from relay.data import chats
 
 
 class HistoryTest(unittest.TestCase):

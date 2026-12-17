@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
-from actions import Action, parse, codex_flags
+from relay.agents.actions import Action, parse, codex_flags
 
 
 class ActionsTest(unittest.TestCase):
@@ -88,7 +88,7 @@ class ActionsTest(unittest.TestCase):
             self.assertEqual(parse(line),[],line)
 
     def test_reply_order_and_repeated_commands(self):
-        from actions import grouped,screen_replies
+        from relay.agents.actions import grouped,screen_replies
         screen = '› setup\n! npm install\n! npm test\n› verify\n! npm test\n! npm run lint\n❯ '
         replies = grouped(screen_replies(screen),Path.cwd())
         self.assertEqual([name for name,_ in replies],['Latest reply   ·   verify','Previous reply   ·   setup'])

@@ -6,17 +6,19 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from app import Project, Session, GLib, Gtk
-from activity import VoiceCall
-import approvals
-import dictation
-import interface
-import usage
+from relay.app import Project, GLib, Gtk
+from relay.session import Session
+from relay.ui import live_view
+from relay.agents.activity import VoiceCall
+from relay.agents import approvals
+from relay.ui import dictation
+from relay.agents import parsing
+from relay.data import usage
 
 
 class InteractionTests(unittest.TestCase):
     def test_native_voice_only_follows_live_call_controls(self):
-        from activity import voice_status
+        from relay.agents.activity import voice_status
         self.assertEqual(voice_status('codex','› \n  voice ● listen    f9 mute   /voice stop'),'Listening')
         self.assertEqual(voice_status('codex','› \n  voice muted    f9 unmute   /voice stop'),'Muted')
         self.assertEqual(voice_status('agy','> \n  Live 01:21 · speaking · f6 mute · esc hang up'),'Speaking')
@@ -67,9 +69,9 @@ class InteractionTests(unittest.TestCase):
 
     def test_voice_controls_are_not_chat_or_pinned_usage(self):
         screen = 'Reply\n› \nvoice ● listen   f9 mute   /voice stop\n42% context left'
-        body,footer,_ = interface.parse_screen(screen,(2,'› '))
+        body,footer,_ = parsing.parse_screen(screen,(2,'› '))
         self.assertEqual((body,footer),('Reply','42% context left'))
-        body,_,_ = interface.parse_screen('Try f9 mute\n› ',(2,'› '))
+        body,_,_ = parsing.parse_screen('Try f9 mute\n› ',(2,'› '))
         self.assertIn('Try f9 mute',body)
 
     def test_background_mute_waits_for_positive_ack_and_never_retries(self):
@@ -107,7 +109,7 @@ class InteractionTests(unittest.TestCase):
         adj = NS(get_value=lambda:75,get_page_size=lambda:25,get_upper=lambda:100)
         live = '> \nLive 00:03 · f6 mute · esc hang up'
         session = NS(voice_call=VoiceCall(state='Listening'),agent_active=Mock(return_value=True),
-                     brand=interface.BRANDS['agy'],term=NS(get_vadjustment=lambda:adj),
+                     brand=parsing.BRANDS['agy'],term=NS(get_vadjustment=lambda:adj),
                      screen=Mock(return_value=live),state='unknown',sending=False,
                      direct=None,send_voice=Mock())
         for screen in ('> ',live.replace('mute','unmute')):
@@ -126,6 +128,40 @@ class InteractionTests(unittest.TestCase):
         adj.get_value = lambda:75
         Session.mute_background(session)
         session.send_voice.assert_called_once_with('mute',automatic=True)
+
+    def test_return_unmutes_only_a_switch_mute_and_only_once(self):
+        adj = NS(get_value=lambda:75,get_page_size=lambda:25,get_upper=lambda:100)
+        muted = '› \nvoice muted    f9 unmute   /voice stop'
+        def session(call,screen=muted,dictating=None):
+            s = NS(voice_call=call,agent_active=Mock(return_value=True),brand=parsing.BRANDS['codex'],
+                   term=NS(get_vadjustment=lambda:adj),screen=Mock(return_value=screen),state='unknown',
+                   sending=False,direct=None,send_voice=Mock())
+            s.window = NS(composer=NS(session=s,voice=NS(state=dictating)))
+            return s
+        # Muted by hand: stays muted.
+        manual = session(VoiceCall(state='Muted'))
+        Session.resume_call(manual)
+        manual.send_voice.assert_not_called()
+        # The screen no longer shows a muted call, or dictation owns the mic.
+        for s in (session(VoiceCall(state='Muted',paused=True),'› \nvoice ● listen   f9 mute   /voice stop'),
+                  session(VoiceCall(state='Muted',paused=True),dictating='recording')):
+            Session.resume_call(s)
+            s.send_voice.assert_not_called()
+        # Muted on switch: one unmute, never repeated after it goes unconfirmed.
+        call = VoiceCall()
+        call.observe('codex','› \nvoice ● listen   f9 mute   /voice stop',0)
+        call.request('mute',0,automatic=True)
+        call.observe('codex',muted,1)
+        self.assertTrue(call.needs_resume())
+        back = session(call)
+        back.send_voice.side_effect = lambda action,automatic: call.request(action,2,automatic)
+        Session.resume_call(back)
+        Session.resume_call(back)
+        back.send_voice.assert_called_once_with('unmute',automatic=True)
+        call.observe('codex',muted,6)
+        self.assertEqual(call.warning,'Unmute unconfirmed')
+        Session.resume_call(back)
+        back.send_voice.assert_called_once()
 
     def test_microphone_meter_is_independent_of_pipe_boundaries(self):
         import array, io
@@ -178,17 +214,17 @@ class InteractionTests(unittest.TestCase):
 
     def test_stale_approval_above_prompt_is_inert(self):
         self.assertIsNone(approvals.parse('Proceed?\n› 1. Yes\n  2. No\n› '))
-        from activity import infer
+        from relay.agents.activity import infer
         old = 'Do you want to proceed?\n❯ 1. Yes\n   2. No\nDone.'
         self.assertEqual(infer(old+'\n❯ '),'unknown')
         self.assertEqual(infer(old+'\n❯ Next step'),'unknown')
         self.assertEqual(infer(old+'\n• Working (3s • esc to interrupt)\n❯ '),'working')
 
     def test_bullets_with_durations_are_reply_text(self):
-        from activity import infer
+        from relay.agents.activity import infer
         reply = 'Results\n• Unit tests (12s)\n• Build (2m)\n› '
         self.assertEqual(infer(reply),'unknown')
-        body,_,thinking = interface.parse_screen(reply)
+        body,_,thinking = parsing.parse_screen(reply)
         self.assertIsNone(thinking)
         self.assertIn('Unit tests (12s)',body)
         self.assertIn('Build (2m)',body)
@@ -216,7 +252,7 @@ class InteractionTests(unittest.TestCase):
         term = Mock()
         term.get_vadjustment.return_value = adj
         item = dict(payload='queued',refs=[],text='queued',id=1)
-        session = NS(term=term,pid=5,brand=interface.BRANDS['codex'],queue=[item],settle=None,
+        session = NS(term=term,pid=5,brand=parsing.BRANDS['codex'],queue=[item],settle=None,
                      agent_active=lambda:True,state='unknown',direct=None,sending=False,image_refs=[],
                      screen=lambda:'› ',cursor_line=lambda:(2,'› '),queue_after=0,queue_paused=False)
         w = NS(active=object(),composer=None,_record_sent=Mock())
@@ -232,15 +268,15 @@ class InteractionTests(unittest.TestCase):
         w._record_sent.assert_called_once_with(session,'queued')
 
     def test_echo_is_bound_to_current_input(self):
-        self.assertFalse(interface.echoed('❯ [Pasted text #1 +3 lines]\nresult\n❯ other',
+        self.assertFalse(parsing.echoed('❯ [Pasted text #1 +3 lines]\nresult\n❯ other',
                                          (7,'❯ other'),'a\nb'))
-        self.assertFalse(interface.echoed('❯ [Pasted text #1 +3 lines]',None,'a\nb',allow_chip=False))
-        self.assertTrue(interface.echoed('❯ first\n\n  second\n─────────',None,'first\n\nsecond'))
-        self.assertFalse(interface.echoed('❯ first\n  second extra',None,'first\nsecond'))
-        self.assertEqual(interface.input_field('prior\n❯ first\n  second\n─────────',None),'❯ first\n  second')
+        self.assertFalse(parsing.echoed('❯ [Pasted text #1 +3 lines]',None,'a\nb',allow_chip=False))
+        self.assertTrue(parsing.echoed('❯ first\n\n  second\n─────────',None,'first\n\nsecond'))
+        self.assertFalse(parsing.echoed('❯ first\n  second extra',None,'first\nsecond'))
+        self.assertEqual(parsing.input_field('prior\n❯ first\n  second\n─────────',None),'❯ first\n  second')
 
     def test_long_scrollback(self):
-        h = interface.Scrollback()
+        h = parsing.Scrollback()
         for i in range(3000):
             h.capture(f'line {i}\nline {i+1}\nline {i+2}',80)
         self.assertEqual(len(h.history),2999)
@@ -248,15 +284,15 @@ class InteractionTests(unittest.TestCase):
 
     def test_colored_limits_and_dynamic_working_label(self):
         warning = 'You’ve hit your usage limit. Try later.'
-        body,footer,info = interface.parse_screen(f'Done\n✻ Simmering… (40s · 1.2k tokens)\n{warning}\n❯ ')
+        body,footer,info = parsing.parse_screen(f'Done\n✻ Simmering… (40s · 1.2k tokens)\n{warning}\n❯ ')
         self.assertEqual((body,footer,info.verb),('Done',warning,'Simmering'))
-        self.assertEqual(interface.status_color(warning,{}),'#f4ad70')
-        self.assertEqual(interface.status_color(warning,{warning:'#ee9955'}),'#ee9955')
+        self.assertEqual(parsing.status_color(warning,{}),'#f4ad70')
+        self.assertEqual(parsing.status_color(warning,{warning:'#ee9955'}),'#ee9955')
 
     def test_multiline_prompt_includes_lists_code_and_blank_lines(self):
         lines = ['❯ Check this','','','  # Heading','  ```','  ! npm test','  ```','Results']
-        view = NS(brand=interface.BRANDS['claude'],session=NS(bg_lines=set(),sent_lines={s.strip() for s in lines[3:7]}))
-        self.assertEqual(interface.LiveView._classify_user_lines(view,lines),[True]*7+[False])
+        view = NS(brand=parsing.BRANDS['claude'],session=NS(bg_lines=set(),sent_lines={s.strip() for s in lines[3:7]}))
+        self.assertEqual(live_view.LiveView._classify_user_lines(view,lines),[True]*7+[False])
 
     def test_dictation_silence_and_insertion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,16 +321,59 @@ class InteractionTests(unittest.TestCase):
                 rule+'  ((°)(°))',row,rule+'   ----','? for shortcuts'])
             return screen,(2+len(draft),row)
         screen,cursor = frame('')
-        self.assertTrue(interface.prompt_is_empty(screen,cursor,interface.BRANDS['claude']))
-        body,footer = interface.split_screen(screen,cursor)
+        self.assertTrue(parsing.prompt_is_empty(screen,cursor,parsing.BRANDS['claude']))
+        body,footer = parsing.split_screen(screen,cursor)
         self.assertEqual(body,'Reply\n✻ Brewed for 1s · done 7:55 PM')
         self.assertNotIn('─',footer)
         message = 'Leave (><) in this message'
         screen,cursor = frame(message)
-        self.assertFalse(interface.prompt_is_empty(screen,cursor,interface.BRANDS['claude']))
-        self.assertTrue(interface.echoed(screen,cursor,message))
-        self.assertFalse(interface.echoed(screen,cursor,'Leave'))
-        self.assertFalse(interface.prompt_is_empty('❯    ( >< )',(2,'❯    ( >< )'),interface.BRANDS['claude']))
+        self.assertFalse(parsing.prompt_is_empty(screen,cursor,parsing.BRANDS['claude']))
+        self.assertTrue(parsing.echoed(screen,cursor,message))
+        self.assertFalse(parsing.echoed(screen,cursor,'Leave'))
+        self.assertFalse(parsing.prompt_is_empty('❯    ( >< )',(2,'❯    ( >< )'),parsing.BRANDS['claude']))
+
+    def test_cli_owned_screen_is_handed_to_the_terminal(self):
+        # Real Claude Code frames captured from VTE: /buddy's picker, then the prompt after Esc.
+        fixtures = Path(__file__).parent/'fixtures'
+        claude = parsing.BRANDS['claude']
+        def load(name):
+            return (fixtures/f'claude-buddy-{name}.txt').read_text()
+        def prompt(screen):
+            # Where VTE puts the caret: after typed text, or before Claude's placeholder hint.
+            row = next(line for line in screen.splitlines() if line.lstrip().startswith('❯'))
+            typed = row.split('❯',1)[1].split('  ')[0].strip()
+            return row.index('❯')+2+(0 if typed.startswith('Try "') else len(typed)),row
+        picker = load('picker')
+        cursor = (0,picker.rstrip().splitlines()[-1])
+        self.assertTrue(parsing.cli_owns_screen(picker,cursor,claude))
+        self.assertIsNone(parsing.prompt_row(picker,cursor)[0])
+        empty,draft = load('prompt-empty'),load('prompt-draft')
+        self.assertFalse(parsing.cli_owns_screen(empty,prompt(empty),claude))
+        self.assertTrue(parsing.prompt_is_empty(empty,prompt(empty),claude))
+        self.assertFalse(parsing.cli_owns_screen(draft,prompt(draft),claude))
+        self.assertEqual(parsing.prompt_value(draft,prompt(draft)),'hello there buddy')
+        # The companion never reaches the transcript or footer: beside a wide
+        # prompt (sharing the status and footer rows) or folded at narrow widths.
+        for name in ('compact','wide-status','prompt-empty'):
+            screen = load(name)
+            body,footer = parsing.split_screen(screen,prompt(screen))
+            with self.subTest(name=name):
+                self.assertTrue(parsing.prompt_is_empty(screen,prompt(screen),claude))
+                for part in ('owl','(°)','/\\','[-]'):
+                    self.assertNotIn(part,body+footer)
+                if name!='prompt-empty':
+                    self.assertTrue(footer.startswith('● high · /effort'))
+        # Shells, blank redraws, work in progress and menus stay with Relay.
+        self.assertFalse(parsing.cli_owns_screen(picker,cursor,parsing.GENERIC))
+        self.assertFalse(parsing.cli_owns_screen('\n\n  loading\n',None,claude))
+        # A reply between turns has no prompt either, but names no keys.
+        reply = '❯ Can you check the sidebar?\n## Project tests\n\nThe terminal redraw passes.\nTry the following command'
+        self.assertFalse(parsing.cli_owns_screen(reply,(0,''),claude))
+        self.assertTrue(parsing.cli_owns_screen(
+            'Agents\n  code-reviewer\n  planner\n\n↑↓ to navigate · Enter to select · Esc to go back',(0,''),claude))
+        self.assertFalse(parsing.cli_owns_screen('Plan\nSteps\n✻ Pondering… (3s · esc to interrupt)',None,claude))
+        menu = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel'
+        self.assertFalse(parsing.cli_owns_screen(menu,(0,'❯ 1. Yes'),claude))
 
     def test_long_slash_window_in_both_directions(self):
         commands = [('❯ ' if i==22 else '  ')+f'/cmd-{i}  Details' for i in range(26)]

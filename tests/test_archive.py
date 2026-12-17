@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from archive import Library, FORTNIGHT as F
-from chats import Chat
+from relay.data.archive import Library, FORTNIGHT as F
+from relay.data.chats import Chat
 from dataclasses import replace
 
 

@@ -1,37 +1,30 @@
-import shutil
-import threading
-import unicodedata
-import chats
-import actions
-import interface
-import attachments
-import agy_prompt
-import archive
-import approvals
-import fx
-import usage
-import shlex
-import time
+"""The Relay application and its project windows."""
 import math
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import sys
 import tempfile
+import threading
+import time
+import unicodedata
 import uuid
-
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, Gio, GLib, Pango, Vte
-from activity import ATTENTION, COLORS, VOICE_KEYS, VoiceCall, foreground, infer, voice_status
-from preview import content, document
-from motion import CursorGlide
+from relay import ICONS, ROOT, VERSION
+from relay.agents import actions, approvals, parsing
+from relay.agents.activity import ATTENTION, VOICE_KEYS, foreground, infer, voice_status
+from relay.data import archive, chats, usage
+from relay.session import Session
+from relay.ui import attachments, fx, live_view
+from relay.ui.preview import content, document
+from relay.ui.widgets import box, brand_mark, button, clear, color, label
 
-ROOT = Path(__file__).resolve().parent
-VERSION = '0.19.0'
 GLib.set_application_name('Relay')
-V = Gtk.Orientation.VERTICAL
 KEYS = {
     'm': ('Read response','read_response'),
     'l': ('Project chats and handoffs', 'history'),
@@ -44,517 +37,6 @@ KEYS = {
     'f': ('Find in terminal','find'), 'h': ('Keyboard shortcuts', 'help'),
 }
 
-def box(vertical=False, **kwargs):
-    return Gtk.Box(orientation=V if vertical else Gtk.Orientation.HORIZONTAL, **kwargs)
-
-def label(title, style='', **kwargs):
-    widget = Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END, **kwargs)
-    if style:
-        widget.add_css_class(style)
-    return widget
-
-def button(title, callback, icon=None, style='flat'):
-    b = Gtk.Button(tooltip_text=title, focus_on_click=False)
-    if icon:
-        fx.icon_control(b)
-        asset = ROOT/'icons'/(icon+'.svg')
-        if asset.exists():
-            b.set_child(Gtk.Image.new_from_file(str(asset)))
-        else:
-            b.set_icon_name(icon+'-symbolic')
-    else:
-        b.set_label(title)
-    b.add_css_class(style)
-    b.connect('clicked', lambda *_: callback())
-    return b
-
-def dot(color):
-    widget = Gtk.Label()
-    widget.set_markup(f'<span foreground="{color}" size="small">●</span>')
-    return widget
-
-def brand_mark(brand):
-    mark = Gtk.Label(tooltip_text=brand.name)
-    mark.set_markup(f'<span foreground="{brand.accent}" size="large">{brand.mark}</span>')
-    return mark
-
-
-def clear(widget):
-    while child := widget.get_first_child():
-        widget.remove(child)
-
-def color(hexcode):
-    rgba = Gdk.RGBA()
-    rgba.parse(hexcode)
-    return rgba
-
-class Session:
-    def __init__(self, window, argv=None, cwd=None, chat=None, title=""):
-        self.window = window
-        self.pid = None
-        self.alias = title
-        self.chat = chat
-        self.cwd = cwd or window.path
-        self.argv = argv
-        self.name = Path(os.environ.get('SHELL') or '/bin/sh').name
-        self.state = 'starting'
-        self.explicit = None
-        self.last_event = None
-        self.status = Path(window.app.runtime.name)/uuid.uuid4().hex
-        self.term = t = Vte.Terminal(hexpand=True, vexpand=True)
-        t.set_cursor_shape(Vte.CursorShape.IBEAM)
-        self.view = t
-        self.glide = CursorGlide(t,enabled=lambda: not self.argv and
-                                 self.name in ('bash','zsh','sh','fish','dash','nu','ksh'))
-        self.draft = Gtk.TextBuffer()
-        self.dictation = None
-        self.voice_call = VoiceCall()
-        self.voice_check = None
-        self.dropped = {}
-        self.image_refs = []
-        self.read_size = 15
-        self.read_family = 1
-        self.direct = None
-        self.scrollback = interface.Scrollback()
-        self.colors = {}
-        self.ansi = {}
-        self.bg_lines = set()
-        self.live_bg = set()
-        self.live_colors = {}
-        self.sent_lines = set()
-        self.prompt_history = []
-        self.history_idx = None
-        self.history_saved = ''
-        self.queue = []
-        self.queue_paused = False
-        self.sending = False
-        self.queue_after = 0
-        self.navigating = False
-        self.confirmed = None
-        self.approval_key = None
-        self.last_stop_at = 0
-        self.last_footer_text = ''
-        self.thread = None
-        self.unread = False
-        self.settle = None
-        self.last_work = 0
-        self.reply_pending = False
-        self.resume_seen = None
-        self.animate = True
-        self.draft.connect('changed', self._draft_edited)
-        t.set_scrollback_lines(50000)
-        t.set_allow_hyperlink(True)
-        t.set_audible_bell(False)
-        self.zoom_terminal('0')
-        self.dpi_handler = t.get_settings().connect('notify::gtk-xft-dpi',self.dpi_changed)
-        t.set_cell_height_scale(1.12)
-        palette = ('22272f f3868b 85d2ab e9c38d 86acf4 c3a3f5 7dcad3 d6dce5 '
-                   '677382 ff999e a1e3bd f9d49a a4c6ff d2b9ff 93e2eb f5f7fc')
-        t.set_clear_background(False)
-        t.set_colors(color('#eeeeee'), color('#111111'), [color('#'+c) for c in palette.split()])
-        self.inspect_at = 0
-        t.connect('contents-changed',self.detect_launch)
-        t.connect('child-exited', self.exited)
-        t.connect('hyperlink-hover-uri-changed', lambda t,uri,*a: t.set_tooltip_text(uri))
-        click = Gtk.GestureClick(button=1)
-        click.connect('released', self.link)
-        t.add_controller(click)
-        self.spawn()
-
-    def dpi_changed(self,*_):
-        term = self.term
-        # Fractional pixel sizes (11pt = 14.67px at 96dpi) can lose the
-        # first scanline of a glyph on VTE repaints, even with full hinting.
-        dpi = term.get_settings().get_property('gtk-xft-dpi')/1024
-        pixels = round(11*(dpi if dpi>0 else 96)/72*self.zoom_step/10)
-        term.set_font(Pango.FontDescription.from_string(f'Monospace {pixels}px'))
-
-    def zoom_terminal(self,key):
-        self.zoom_step = 10 if key=='0' else min(30,max(5,self.zoom_step+(-1 if key=='minus' else 1)))
-        self.dpi_changed()
-
-    def agent_active(self):
-        if not self.pid or not self.brand or self not in self.window.sessions:
-            return False
-        try:
-            return foreground(self.pid)[1] == self.brand.name
-        except (OSError,ValueError,IndexError):
-            return False
-
-    def screen(self):
-        return self.term.get_text_format(Vte.Format.TEXT) or ''
-
-    @property
-    def call(self):
-        return self.voice_call.state
-
-    @property
-    def call_pending(self):
-        return self.voice_call.pending
-
-    def check_voice_soon(self):
-        if self.voice_check is not None:
-            return
-        def check():
-            self.voice_check = None
-            if self in self.window.sessions:
-                if self.update():
-                    self.window.app.refresh()
-                if self.window.active is self and self.window.composer:
-                    self.window.composer.indicator()
-            return False
-        self.voice_check = GLib.timeout_add(80,check)
-
-    def send_voice(self,action,automatic=False):
-        call = self.voice_call
-        call.request(action,time.monotonic(),automatic)
-        key = 'mute' if action=='unmute' else action
-        self.term.feed_child(VOICE_KEYS[self.brand.provider][key])
-        self.check_voice_soon()
-
-    def mute_background(self):
-        # F6 also *starts* AGY voice. Never toggle from a cached status, a
-        # historical scroll position, or while a previous key is outstanding.
-        call = self.voice_call
-        if not call.needs_mute() or not self.agent_active():
-            return
-        adj = self.term.get_vadjustment()
-        if adj.get_value()+adj.get_page_size()<adj.get_upper()-.5:
-            return
-        screen = self.screen()
-        if (self.direct or self.sending or self.state=='approval' or approvals.parse(screen)
-                or agy_prompt.needs_terminal(screen)):
-            return
-        live = voice_status(self.brand.provider,screen)
-        if live and live not in ('Muted','Connecting','Live'):
-            self.send_voice('mute',automatic=True)
-
-    def cursor_line(self):
-        t = self.term
-        col,row = t.get_cursor_position()
-        line,_ = t.get_text_range_format(Vte.Format.TEXT,row,0,row,t.get_column_count()-1)
-        return col,line or ''
-
-    def capture_transcript(self,text):
-        t = self.term
-        adj = t.get_vadjustment()
-        top = int(adj.get_upper()-adj.get_page_size())
-        cols = t.get_column_count()
-        h = self.scrollback
-        previous = h.top
-        h.top = top
-        displaced = None
-        # A resumed CLI can print several screens before its first frame.
-        # Never import shell history from before a manually started agent.
-        if previous is None and self.argv and self.argv[0] in interface.BRANDS:
-            previous = 0
-        if previous is not None and top>previous and h.columns in (None,cols):
-            raw,_ = t.get_text_range_format(Vte.Format.TEXT,max(previous,top-50000),0,top-1,cols-1)
-            if raw:
-                rows = interface.transcript_lines(raw.splitlines())
-                displaced = interface.mask_images('\n'.join(rows),self.image_refs).split('\n') if rows else []
-        h.capture(text,cols,displaced)
-
-    def check_reply(self):
-        # Inline sessions have real scrollback. Some full-screen CLIs instead
-        # replace the entire grid with the tail of a completed response.
-        h = self.scrollback
-        if (h.top!=0 or self.direct or self.state not in ('unknown','completed')
-                or len(h.previous)<max(4,self.term.get_row_count()//2)
-                or self.reply_pending or h.checked==h.previous):
-            return
-        h.checked = h.previous
-        self.reply_pending = True
-        pid,project = self.pid,self.directory()
-        known = self.chat.key if self.chat else None
-        def done(body):
-            self.reply_pending = False
-            if (self in self.window.sessions and self.pid==pid and self.scrollback is h
-                    and h.checked==h.previous and self.state in ('unknown','completed')
-                    and h.recover_codex(interface.mask_images(body,self.image_refs))):
-                view = self.window.composer
-                if view and view.session is self:
-                    view.changed()
-            return False
-        def read():
-            body = ''
-            try:
-                key = chats.live_key(pid) or known
-                if key and key[0]=='codex':
-                    recent = chats.recent_replies(project,key)
-                    if recent:
-                        body = recent[0][1]
-            except (OSError,ValueError,TypeError,KeyError,archive.sqlite3.Error):
-                pass
-            finally:
-                GLib.idle_add(done,body)
-        threading.Thread(target=read,daemon=True).start()
-
-    def detect_launch(self,t):
-        # Catch a foreground change before GTK paints the first agent frame.
-        if not self.pid:
-            return
-        if self.brand:
-            if self.call_pending or self.call:
-                self.check_voice_soon()
-            if (self.window.active is not self or not self.window.composer) and not self.direct:
-                screen = t.get_text_format(Vte.Format.TEXT) or ''
-                if self.state!='approval' and not agy_prompt.needs_terminal(screen):
-                    text = interface.response(screen,self.cursor_line())
-                    self.capture_colors()
-                    self.capture_transcript(interface.mask_images(text,self.image_refs))
-            return
-        if self.window.active is not self:
-            return
-        now = GLib.get_monotonic_time()
-        if now < self.inspect_at:
-            return
-        self.inspect_at = now+12000
-        try:
-            if foreground(self.pid)[1] in interface.BY_NAME and self.update():
-                self.window.app.refresh()
-        except (OSError,ValueError,IndexError):
-            pass
-
-    def _draft_edited(self, *_):
-        if not getattr(self, '_navigating_history', False):
-            self.history_idx = None
-
-    def capture_colors(self):
-        # Keep the CLI's own colors and background markers for lines in the shared view.
-        try:
-            html = self.term.get_text_format(Vte.Format.HTML) or ''
-        except (GLib.Error,TypeError):
-            return
-        fgs, bgs = interface.line_styles(html,self.ansi)
-        while len(self.ansi)>3000:
-            self.ansi.pop(next(iter(self.ansi)))
-        self.colors.update(fgs)
-        self.live_bg = bgs
-        self.live_colors = fgs
-        self.bg_lines.update(bgs)
-        while len(self.colors)>3000:
-            self.colors.pop(next(iter(self.colors)))
-        while len(self.bg_lines)>2000:
-            self.bg_lines.pop()
-
-    def viewed(self):
-        w = self.window
-        return w.active is self and w.is_active() and w.get_visible()
-
-    def finished(self):
-        # Debounced: a working hint can blink off between redraws.
-        self.settle = None
-        if self not in self.window.sessions or self.state=='working' or self.state in ATTENTION:
-            return False
-        if not self.viewed():
-            self.unread = True
-            self.window.app.refresh()
-        return False
-
-    def spawn(self):
-        env = ['RELAY_STATUS_FILE='+str(self.status), 'COLORTERM=truecolor',
-               'PATH='+str(ROOT/'bin')+':'+os.environ['PATH']]
-        shell = os.environ.get('SHELL') or '/bin/sh'
-        self.term.spawn_async(Vte.PtyFlags.DEFAULT, str(self.cwd), self.argv or [shell], env,
-                      GLib.SpawnFlags.SEARCH_PATH, None, None, -1, None, self.started, None)
-
-    def link(self, gesture, n, x, y):
-        if gesture.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
-            uri = self.term.check_hyperlink_at(x,y)
-            if uri and uri.startswith(('https://','http://')):
-                Gtk.UriLauncher(uri=uri).launch(self.window, None, None)
-
-    @property
-    def brand(self):
-        if self.argv and self.argv[0] in interface.BRANDS:
-            return interface.BRANDS[self.argv[0]]
-        return interface.BY_NAME.get(self.name)
-
-    @property
-    def title(self):
-        if self.alias:
-            return self.alias
-        if self.brand:
-            return self.thread or 'New chat'
-        return self.name
-
-    def started(self, term, pid, error, *_):
-        if error:
-            self.state = 'failed'
-            self.chat = None
-            term.feed(str(error).encode())
-            self.window.app.refresh()
-        elif self not in self.window.sessions:
-            self.stop(pid)
-        else:
-            self.pid = pid
-            self.window.app.poll()
-
-    def exited(self, term, status):
-        self.pid = None
-        self.voice_call = VoiceCall()
-        if self not in self.window.sessions:
-            return
-        if self.argv:
-            self.argv = self.chat = None
-            self.glide.cancel()
-            self.alias = ''
-            code = os.waitstatus_to_exitcode(status)
-            term.feed(f'\r\n[Process exited with status {code}]\r\n'.encode())
-            GLib.idle_add(self.restart)
-        else:
-            self.window.remove(self)
-
-    def restart(self):
-        if self in self.window.sessions:
-            self.spawn()
-        return False
-
-    def directory(self):
-        if self.pid:
-            try:
-                cwd = Path(f'/proc/{self.pid}/cwd').readlink()
-                if cwd.is_dir():
-                    return cwd
-            except OSError:
-                pass
-        return self.cwd
-
-    def stop(self, pid=None):
-        if pid or self.pid:
-            try:
-                os.kill(pid or self.pid, signal.SIGHUP)
-            except ProcessLookupError:
-                pass
-
-    def update(self):
-        if not self.pid:
-            return False
-        old = self.name, self.state
-        old_call = self.voice_call.label
-        try:
-            name, agent = foreground(self.pid)
-            self.name = agent or name
-        except (OSError, ValueError, IndexError):
-            agent = None
-            state = 'unknown'
-        else:
-            state = 'shell'
-            if agent:
-                t = self.term
-                adj = t.get_vadjustment()
-                at_bottom = adj.get_value()+adj.get_page_size()>=adj.get_upper()-.5
-                screen = (t.get_text_format(Vte.Format.TEXT) or '') if at_bottom else ''
-                state = 'approval' if agent=='Antigravity' and agy_prompt.needs_terminal(screen) else infer(screen)
-        if not agent or self.name!=old[0]:
-            self.voice_call = VoiceCall()
-        if agent and self.brand and self.brand.provider in VOICE_KEYS:
-            self.voice_call.observe(self.brand.provider,screen,time.monotonic(),
-                                    not at_bottom or self.direct or state=='approval')
-            if self.window.active is not self or not self.window.is_active():
-                self.mute_background()
-        if agent and self.name != old[0]:
-            self.explicit = None
-        try:
-            stat = self.status.stat()
-            revision = stat.st_ino, stat.st_mtime_ns
-            if revision != self.last_event:
-                with self.status.open() as f:
-                    event = f.read(32).strip()
-                self.last_event = revision
-                if event in COLORS:
-                    self.explicit = None if event == 'unknown' else event
-        except OSError:
-            pass
-        if self.name!=old[0]:
-            self.thread = None
-            self.last_footer_text = ''
-            self.colors.clear()
-            self.ansi.clear()
-            self.bg_lines.clear()
-            self.sent_lines.clear()
-            self.confirmed = None
-            self.direct = None
-            if self.queue:
-                self.queue_paused = True
-            self.scrollback = interface.Scrollback()
-            if agent:
-                picker = chats.resume_picker(self.pid)
-                if picker and picker!=self.resume_seen:
-                    self.resume_seen = picker
-                    GLib.idle_add(self.window.resume_picker,self,*picker)
-            else:
-                self.resume_seen = None
-        # Claude redraws the spinner between tool calls. Hold only inferred
-        # activity through brief gaps. Explicit events and menus win at once.
-        now = GLib.get_monotonic_time()
-        if agent=='Claude Code' and not self.explicit:
-            if state=='working':
-                self.last_work = now
-            elif (state=='unknown' and old==(self.name,'working') and now-self.last_work<1800000
-                  and not approvals.parse(screen) and not interface.finished_turn(screen)):
-                state = 'working'
-        else:
-            self.last_work = 0
-        self.state = self.explicit or state
-        if agent=='Codex':
-            self.check_reply()
-        menu = approvals.parse(self.screen()) if self.state=='approval' else None
-        key = (menu.signature,menu.selected.number) if menu and menu.selected else None
-        menu_changed = key!=self.approval_key
-        self.approval_key = key
-        if self.confirmed and not menu and not approvals.parse(self.screen()):
-            self.confirmed = None
-        if old[1]=='working' and self.state!='working' and self.settle is None:
-            self.settle = GLib.timeout_add(1200,self.finished)
-        elif self.state=='working' and self.settle is not None:
-            GLib.source_remove(self.settle)
-            self.settle = None
-        return menu_changed or old_call!=self.voice_call.label or old != (self.name, self.state)
-
-    def row(self, subtitle=False):
-        row = box(spacing=9)
-        brand = self.brand
-        if brand:
-            row.append(brand_mark(brand))
-        elif self.name in ('bash','sh','zsh','fish','dash','nu','ksh'):
-            row.append(Gtk.Image.new_from_file(str(ROOT/'icons/terminal.svg')))
-            if self.state not in ('shell','starting','unknown','working'):
-                row.append(dot(COLORS[self.state]))
-        else:
-            row.append(dot(COLORS[self.state]))
-        title = self.title
-        if self.alias and self.name != self.alias and not brand:
-            title += ' · '+self.name
-        if brand:
-            # The thread is the name. The harness is context.
-            text = box(True,hexpand=True,valign=Gtk.Align.CENTER)
-            text.append(label(title,'thread',max_width_chars=36 if subtitle else 20,tooltip_text=title))
-            text.append(label(brand.name,'harness'))
-            row.append(text)
-        else:
-            row.append(label(title,hexpand=True,max_width_chars=36 if subtitle else 18))
-        if self.state=='working':
-            row.append(fx.Loader(brand.provider if brand else 'terminal',15,valign=Gtk.Align.CENTER,
-                                 tooltip_text='Working'))
-        elif self.state not in ('shell','starting','unknown'):
-            if brand:
-                row.append(dot(COLORS[self.state]))
-            row.append(label(self.state,'small'))
-        elif self.state=='unknown' and subtitle:
-            row.append(label('Unknown','small'))
-        if self.call or self.call_pending:
-            muted = self.call=='Muted'
-            badge = Gtk.Image(file=str(ROOT/'icons'/('mic-muted.svg' if muted else 'voice.svg')))
-            badge.set_tooltip_text('Voice · '+self.voice_call.label)
-            row.append(badge)
-            away = self.window.active is not self or not self.window.is_active()
-            if self.voice_call.warning or (away and not muted and not self.call_pending):
-                row.append(label('Check mic','voice-warning'))
-        if self.unread and self.state not in ATTENTION:
-            row.append(fx.unread_mark(brand.accent if brand else self.window.accent))
-        return row
 
 class Project(Gtk.ApplicationWindow):
     def __init__(self, app, path):
@@ -584,7 +66,7 @@ class Project(Gtk.ApplicationWindow):
         header.pack_end(button('Keyboard shortcuts  Ctrl Shift H', self.help, 'keyboard'))
         header.pack_end(button('Usage across harnesses  Ctrl Shift U', self.usage, 'usage'))
         self.alerts = fx.icon_control(button('Attention  Ctrl Shift A', self.attention))
-        bell = Gtk.Overlay(child=Gtk.Image.new_from_file(str(ROOT/'icons/bell.svg')))
+        bell = Gtk.Overlay(child=Gtk.Image.new_from_file(str(ICONS/'bell.svg')))
         self.alert_count = Gtk.Label(halign=Gtk.Align.END,valign=Gtk.Align.START,visible=False,can_target=False)
         self.alert_count.add_css_class('count')
         bell.add_overlay(self.alert_count)
@@ -732,6 +214,8 @@ class Project(Gtk.ApplicationWindow):
         if not self.is_active() and self.composer and self.composer.voice.recording:
             self.composer.voice.stop()
         if self.is_active():
+            if self.active:
+                self.active.resume_call()
             self.app.clear_ids()
             if self.active and self.active.unread:
                 self.active.unread = False
@@ -1022,6 +506,8 @@ class Project(Gtk.ApplicationWindow):
         if not self.is_active() or not self.get_visible():
             self.present()
         s.term.grab_focus()
+        if self.is_active():
+            s.resume_call()
         self.app.refresh()
 
     def remove(self, s):
@@ -1255,7 +741,7 @@ class Project(Gtk.ApplicationWindow):
                 return stop('Could not verify the highlighted option.')
             if slash:
                 s.capture_colors()
-                screen,cursor = interface.prompt_frame(s.screen(),s.cursor_line())
+                screen,cursor = parsing.prompt_frame(s.screen(),s.cursor_line())
                 menu = approvals.parse_slash(screen,cursor,s.live_bg,s.live_colors)
             else:
                 menu = approvals.parse(s.screen())
@@ -1654,7 +1140,7 @@ class Project(Gtk.ApplicationWindow):
             harness.set_selected(list(chats.PROVIDERS).index(provider)+1)
         controls.append(harness)
         def badge(provider):
-            widget = label(interface.BRANDS[provider].mark+'  '+chats.PROVIDERS[provider],
+            widget = label(parsing.BRANDS[provider].mark+'  '+chats.PROVIDERS[provider],
                            'badge',width_chars=15,valign=Gtk.Align.CENTER)
             widget.add_css_class(provider)
             return widget
@@ -1787,7 +1273,7 @@ class Project(Gtk.ApplicationWindow):
             clear(footer)
             footer.append(label('New chat','small'))
             for provider,name in chats.PROVIDERS.items():
-                new_chat = button(interface.BRANDS[provider].mark+'  '+name,
+                new_chat = button(parsing.BRANDS[provider].mark+'  '+name,
                                   lambda p=provider:open_chat(p,share=bool(source) and include.get_active()))
                 new_chat.add_css_class(provider)
                 footer.append(new_chat)
@@ -2172,7 +1658,7 @@ class Project(Gtk.ApplicationWindow):
         else:
             selected = t.get_text_selected(Vte.Format.TEXT)
             text = selected or self.visible_text()
-            raw = interface.response(text) if self.active.brand and not selected else text
+            raw = parsing.response(text) if self.active.brand and not selected else text
         try:
             child = document(raw,self.active.directory())
         except (OSError,ValueError,GLib.Error,RecursionError) as error:
@@ -2275,12 +1761,33 @@ class Project(Gtk.ApplicationWindow):
         if self.composer:
             self.composer.focus_input()
 
+    def cli_screen(self,s):
+        """Hand an unfamiliar CLI screen its own keys if it is still showing shortly."""
+        if s.native_check is not None:
+            return
+        def check():
+            s.native_check = None
+            view = self.composer
+            if (s.native or s is not self.active or not view or view.session is not s
+                    or not s.agent_active()
+                    or not parsing.cli_owns_screen(s.screen(),s.cursor_line(),s.brand)):
+                if view and view.session is s:
+                    view.changed()
+                return False
+            s.native = True
+            s.direct = None
+            self.dismiss_compose()
+            self.notice(f'{s.brand.name} opened its own screen. Keys go straight to it until its prompt returns.')
+            s.check_native()
+            return False
+        s.native_check = GLib.timeout_add(350,check)
+
     def restore_agent(self):
         s = self.active
-        if (s and s in self.sessions and s.brand and not self.composer
+        if (s and s in self.sessions and s.brand and not s.native and not self.composer
                 and not self.reader and self.switch_results is None and self.action_list is None
                 and not self.action_request):
-            self.composer = interface.LiveView(s,self,True)
+            self.composer = live_view.LiveView(s,self,True)
             self.surface.add_overlay(self.composer)
             self.stack.set_opacity(0)
             self.composer.start()
@@ -2303,7 +1810,7 @@ class Project(Gtk.ApplicationWindow):
         except (OSError,ValueError,IndexError):
             return False
         screen = self.visible_text()
-        if not interface.prompt_is_empty(screen,s.cursor_line(),s.brand):
+        if not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand):
             return False
         self.composer.slash_grace = GLib.get_monotonic_time()+600000
         self.composer.show_panel('slash','› /',(3,'› /'))
@@ -2314,7 +1821,7 @@ class Project(Gtk.ApplicationWindow):
         # Escape closes the CLI popup but leaves its query behind on both
         # Claude and Codex. Clear only a verified command prefix at the caret.
         s = self.active
-        screen,cursor = interface.prompt_frame(s.screen(),s.cursor_line())
+        screen,cursor = parsing.prompt_frame(s.screen(),s.cursor_line())
         menu = self.composer.current_slash
         query = menu.query if menu else ''
         if (query and len(query)<=64 and query.isascii()
@@ -2385,7 +1892,7 @@ class Project(Gtk.ApplicationWindow):
             self.notice('Voice controls changed. Check the current call status.')
             return
         if action=='start' and (s.draft.get_char_count() or s.dropped or view.attachments.pending
-                                or not interface.prompt_is_empty(screen,s.cursor_line(),s.brand)):
+                                or not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand)):
             self.notice('Start a voice call with an empty prompt.')
             return
         # Only forward the requested key to the verified foreground process.
@@ -2436,7 +1943,7 @@ class Project(Gtk.ApplicationWindow):
         if view and (view.voice.state or view.session is not s):
             return
         screen = s.screen()
-        if approvals.parse(screen) or not interface.prompt_is_empty(screen,s.cursor_line(),s.brand):
+        if approvals.parse(screen) or not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand):
             return
         item = s.queue[0]
         self._submit_payload(view,s,item['text'],item['payload'],item['refs'],from_queue=item)
@@ -2568,10 +2075,13 @@ class Project(Gtk.ApplicationWindow):
                 self.notice('Waiting for the agent to accept input. Your draft is saved.')
             return
         screen,cursor = session.screen(),session.cursor_line()
-        if not interface.prompt_is_empty(screen,cursor,brand):
+        if not parsing.prompt_is_empty(screen,cursor,brand):
             if from_queue is None:
-                if interface.echoed(screen,cursor,value,allow_chip=False):
+                if parsing.echoed(screen,cursor,value,allow_chip=False):
                     finish(True)
+                elif parsing.cli_owns_screen(screen,cursor,brand):
+                    self.notice(f'{brand.name} is showing its own screen. Your draft is saved.')
+                    self.cli_screen(session)
                 else:
                     view.editor.grab_focus()
                     self.notice('Draft saved. Ctrl Enter reviews the CLI input.')
@@ -2588,7 +2098,7 @@ class Project(Gtk.ApplicationWindow):
         deadline = GLib.get_monotonic_time()+(1800000 if '\n' in value else 1200000)
         def confirm():
             if ready():
-                if interface.echoed(session.screen(),session.cursor_line(),value):
+                if parsing.echoed(session.screen(),session.cursor_line(),value):
                     return finish(True)
                 if GLib.get_monotonic_time()<deadline:
                     return True
@@ -2617,18 +2127,21 @@ class Project(Gtk.ApplicationWindow):
             self.notice('Agent changed. Your draft was kept.')
             return
         screen,cursor = s.screen(),s.cursor_line()
-        if not interface.prompt_is_empty(screen,cursor,s.brand):
+        if not parsing.prompt_is_empty(screen,cursor,s.brand):
             # Review existing input without appending a second copy of a
             # partial paste or combining it with the editor's unsent draft.
-            if interface.input_field(screen,cursor) and not approvals.parse(screen):
+            if parsing.input_field(screen,cursor) and not approvals.parse(screen):
                 self.composer.show_panel('input',screen,cursor)
                 self.notice('Reviewing CLI input. Your separate draft is saved.')
+            elif parsing.cli_owns_screen(screen,cursor,s.brand):
+                self.notice(f'{s.brand.name} is showing its own screen. Your draft is saved.')
+                self.cli_screen(s)
             else:
                 self.notice('Waiting for the agent prompt. Your draft is saved.')
             return
         s.image_refs = (s.image_refs+list(s.dropped))[-50:]
         self.composer.attachments.clear()
-        self.composer.show_panel('input','› '+interface.mask_images(value,s.image_refs),(0,''))
+        self.composer.show_panel('input','› '+parsing.mask_images(value,s.image_refs),(0,''))
         # Until the CLI echoes the paste, its prompt still looks empty. Do not leave input mode for that.
         s.input_since = GLib.get_monotonic_time()
         s.term.paste_text(value)
@@ -2709,7 +2222,7 @@ class Project(Gtk.ApplicationWindow):
                 card.add_css_class('usage-card')
                 card.add_css_class(item.provider)
                 top = box(spacing=7)
-                top.append(brand_mark(interface.BRANDS[item.provider]))
+                top.append(brand_mark(parsing.BRANDS[item.provider]))
                 top.append(label(item.name,'title',hexpand=True))
                 top.append(label(f'{item.live_tabs} open','small'))
                 card.append(top)
@@ -2801,7 +2314,7 @@ class Relay(Gtk.Application):
     def do_startup(self):
         Gtk.Application.do_startup(self)
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
-        theme.add_search_path(str(ROOT/'icons'))
+        theme.add_search_path(str(ICONS))
         Gtk.Window.set_default_icon_name('relay')
         settings = Gtk.Settings.get_default()
         settings.set_property('gtk-interface-color-scheme', Gtk.InterfaceColorScheme.DARK)
@@ -2813,7 +2326,7 @@ class Relay(Gtk.Application):
         settings.set_property('gtk-xft-hinting',0)
         settings.set_property('gtk-xft-hintstyle','hintnone')
         css = Gtk.CssProvider()
-        css.load_from_path(str(ROOT/'style.css'))
+        css.load_from_path(str(ROOT/'ui'/'style.css'))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         GLib.timeout_add(750,self.poll)
@@ -2885,5 +2398,9 @@ class Relay(Gtk.Application):
         for w in self.projects.values():
             w.refresh()
 
-if __name__ == '__main__':
+def main():
     sys.exit(Relay().run(sys.argv))
+
+
+if __name__ == '__main__':
+    main()

@@ -1,653 +1,26 @@
-"""Shared presentation for interactive terminal agents, with no process control."""
-from dataclasses import dataclass
-import re
-import math
-import time
-import attachments
-from dictation import Voice
-import agy_prompt
+"""The live agent view: a chat-style window onto an agent CLI's terminal.
+
+The CLI keeps the session. This view reads its screen and forwards keys."""
 from concurrent.futures import ThreadPoolExecutor
+import math
+import re
+import time
 from urllib.parse import urlparse,unquote
 import gi
 gi.require_version('Gtk','4.0')
 from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
-from preview import IMAGES
-import actions
-import approvals
-from activity import VOICE_KEYS, parse_thinking_line, strip_interrupt, interrupt_footer, voice_control_row, voice_status
-import fx
-import html as _html
-from pathlib import Path
+from relay import ICONS
+from relay.agents import actions, antigravity, approvals
+from relay.agents.activity import VOICE_KEYS, interrupt_footer
+from relay.agents.parsing import (GENERIC, _ART, _META, _PROMPT, _RULE, cli_owns_screen, input_field,
+                                 line_key, mask_images, parse_screen, prompt_frame, prompt_is_empty,
+                                 reflow_prose, status_color)
+from relay.ui import attachments, fx
+from relay.ui.dictation import Voice
+from relay.ui.preview import IMAGES
 
 _DECODER = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-preview')
 _INLINE = re.compile(r'\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|(!?)\[([^\]]*)\]\(([^)]+)\)')
-_ROOT = Path(__file__).resolve().parent
-
-@dataclass(frozen=True)
-class Identity:
-    provider: str
-    name: str
-    mark: str
-    accent: str
-
-BRANDS = {
-    'codex': Identity('codex','Codex','⬡','#a5dccc'),
-    'claude': Identity('claude','Claude Code','✳','#f0a77c'),
-    'agy': Identity('agy','Antigravity','◒','#abbdff'),
-}
-GENERIC = Identity('terminal','Terminal','›_','#c6c6c6')
-BY_NAME = {b.name:b for b in BRANDS.values()}
-
-_RULE = re.compile(r'^[─━═╭╰╮╯┌└┐┘\s]{5,}$')
-_PROMPT = re.compile(r'^[❯›>]\s*(.*)$')
-_HINT = re.compile(r'^(?:Try ["“\']|Ask Codex\b|Type (?:a |your |/)|Press |Implement \{|Explain this codebase|Find and fix a bug|Write tests for |Summarize recent commits|Improve documentation in |Run /review\b)',re.I)
-_FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrupt|shift\+tab to cycle|[◐◑◒◓○●]\s+\w+\s+·\s+/effort$|[⏵▶]+ .*?mode on|← for .*?shortcuts|(?:gpt-|o[1-9]-|codex-|claude-|gemini-).*?[·•]|\d+% context left)',re.I)
-_ART = re.compile(r'[\u2580-\u259f]{2,}|[╭╮╰╯┌┐└┘│]')
-_PASTE_CHIP = re.compile(r'\[Pasted\s+(?:text|content|image|clipboard)[^\]]*\]',re.I)
-
-_FRAME_RULE = re.compile(r'^(\s*[─━]{8,})\s{1,}(.{1,36})$')
-
-
-def prompt_frame(screen,cursor):
-    """Exclude Claude's right-hand companion only inside a framed prompt.
-
-    The decorations share terminal rows with the editable input. Use the
-    width of both dividers, never whitespace or the content of a draft alone.
-    """
-    if '❯' not in screen or ('─' not in screen and '━' not in screen):
-        return screen,cursor
-    rows = screen.splitlines()
-    for i in range(len(rows)-2,0,-1):
-        if not rows[i].lstrip().startswith('❯'):
-            continue
-        top = _FRAME_RULE.fullmatch(rows[i-1].rstrip())
-        if not top or not top[2].strip():
-            continue
-        end = next((j for j in range(i+1,len(rows)) if _FRAME_RULE.fullmatch(rows[j].rstrip())),None)
-        if end is None:
-            continue
-        bottom = _FRAME_RULE.fullmatch(rows[end].rstrip())
-        width = min(len(top[1]),len(bottom[1]))
-        if not re.search(r'[^\w\s]',top[2]+bottom[2]):
-            continue
-        for j in range(max(0,i-3),end+1):
-            old = rows[j]
-            if j in (i-1,end):
-                rows[j] = '─'*width
-            elif j<i-1:
-                if len(old)-len(old.lstrip())>=width:
-                    rows[j] = ''
-            elif len(old)>width or not old.isascii():
-                # Slice in terminal columns, including double-width CJK text.
-                pos = 0
-                for k,char in enumerate(old):
-                    if pos>=width:
-                        if char.isspace():
-                            rows[j] = old[:k].rstrip()
-                        break
-                    pos += 0 if GLib.unichar_iszerowidth(char) else 2 if GLib.unichar_iswide(char) else 1
-            if cursor and j>=i and cursor[1].strip()==old.strip():
-                cursor = cursor[0],rows[j]
-        return '\n'.join(rows),cursor
-    return screen,cursor
-
-
-def prompt_row(screen,cursor=None):
-    """Find the bottom prompt without interpreting model/status rows as a draft."""
-    screen,cursor = prompt_frame(screen,cursor)
-    if agy_prompt.needs_terminal(screen):
-        return None,None
-    lines = screen.splitlines()
-    indexes = [n for n,line in enumerate(lines) if line.strip()]
-    for n in reversed(indexes[-7:]):
-        line = lines[n].strip()
-        if _FOOTER.match(line) or _RULE.fullmatch(line):
-            continue
-        m = _PROMPT.fullmatch(line)
-        if m:
-            value = m[1].replace('\xa0',' ')
-            if agy_prompt.is_placeholder(line,cursor):
-                value = ""
-            if cursor is not None and cursor[0]==2 and cursor[1].strip()==line and _HINT.match(value):
-                value = ''
-            return n,value
-        if cursor is None:
-            break
-        # A custom status line can contain arbitrary text. Only trust a
-        # candidate above it if VTE also locates the cursor on that prompt.
-        if not _PROMPT.fullmatch(cursor[1].strip()):
-            break
-        if line==cursor[1].strip():
-            break
-    return None,None
-
-
-def prompt_value(screen,cursor=None):
-    return prompt_row(screen,cursor)[1]
-
-
-def claude_suggestion(screen,cursor,brand):
-    """Claude can replace its initial hint with a generated next-step suggestion."""
-    if not brand or brand.provider!='claude' or not cursor or cursor[0]!=2:
-        return False
-    screen,cursor = prompt_frame(screen,cursor)
-    row,value = prompt_row(screen,cursor)
-    lines = screen.splitlines()
-    return bool(value and row and row+1<len(lines) and lines[row].strip()==cursor[1].strip()
-                and lines[row].strip().startswith('❯') and _RULE.fullmatch(lines[row-1])
-                and _RULE.fullmatch(lines[row+1]))
-
-
-def prompt_is_empty(screen,cursor,brand):
-    val = prompt_value(screen,cursor)
-    return val == '' or claude_suggestion(screen,cursor,brand)
-
-
-def echoed(screen,cursor,expected,allow_chip=True):
-    """Match a single-line or multiline draft, including wraps and CLI paste chips."""
-    screen,cursor = prompt_frame(screen,cursor)
-    expected = expected.strip()
-    if not expected:
-        return False
-    if '\n' not in expected:
-        if prompt_value(screen,cursor)==expected:
-            return True
-        if not cursor or not cursor[1].strip() or agy_prompt.needs_terminal(screen):
-            return False
-        lines = [line.replace('\xa0',' ').rstrip() for line in screen.splitlines()]
-        tail = cursor[1].replace('\xa0',' ').strip()
-        for last in range(len(lines)-1,max(-1,len(lines)-12),-1):
-            if lines[last].strip()!=tail:
-                continue
-            for first in range(last-1,max(-1,last-16),-1):
-                m = _PROMPT.fullmatch(lines[first].strip())
-                if m:
-                    value = m[1]
-                    for line in lines[first+1:last+1]:
-                        more = line.lstrip()
-                        if not more:
-                            return False
-                        if expected.startswith(value+more):
-                            value += more
-                        elif expected.startswith(value+' '+more):
-                            value += ' '+more
-                        else:
-                            return False
-                    return value==expected
-            break
-        return False
-    # Multiline draft: match either a CLI paste summary chip or the echoed prompt lines.
-    if agy_prompt.needs_terminal(screen):
-        return False
-    lines = [line.replace('\xa0',' ').rstrip() for line in screen.splitlines()]
-    # A paste chip in an earlier turn must never submit a different draft.
-    for i in range(len(lines)-1,-1,-1):
-        m = _PROMPT.fullmatch(lines[i].strip())
-        if not m:
-            continue
-        block = [m[1].strip()]
-        for line in lines[i+1:]:
-            if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
-                break
-            if line.strip():
-                block.append(line.strip())
-        if allow_chip and len(block)==1 and _PASTE_CHIP.fullmatch(block[0]):
-            return True
-        return re.sub(r'\s+','',''.join(block))==re.sub(r'\s+','',expected)
-    return False
-
-
-def mask_images(text,refs):
-    if not refs or '"' not in text:
-        return text
-    # Terminal applications can insert line breaks into long file references.
-    def replace(match):
-        ref = re.sub(r'\n[ \t]*','',match[0])
-        return '[image]' if ref in refs else match[0]
-    return re.sub(r'"(?:[^"\\]|\\.)*"',replace,text)
-
-
-_LIMIT = re.compile(r'^(?:[⚠!△]\ufe0f?\s*)?(?:(?:you(?:[\x27’]ve| have)?\s+)?(?:hit |reached |approaching )?(?:your |the )?(?:usage |rate |weekly |daily |session |5h |[0-9]+[- ]hour )?limits?\b|(?:less than |under )?\d+%\s+(?:of |context |left|remaining)|(?:context|tokens?|weekly|5h)\s*[:·]?\s*\d+%)',re.I)
-_META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brewed for|cooked for|churned for|thought for|elapsed|finished in|completed in|compacted conversation|context compacted|background terminal|ran \d+ commands?|explored \d+ files?)\b',re.I)
-
-
-def finished_turn(screen):
-    for row in reversed(screen.rstrip().splitlines()[-8:]):
-        if re.match(r'^[❯›]\s+\S',row.strip()):
-            return False
-        if re.match(r'^[─━ ·✻✳✽✶*]*(?:worked|brewed|baked|cooked|thought|churned) for\b',row.strip(),re.I):
-            return True
-    return False
-
-
-def parse_screen(text,cursor=None):
-    """Separate transcript, pinned CLI footer, and active thinking metadata."""
-    text,cursor = prompt_frame(text,cursor)
-    lines = text.rstrip().splitlines()
-    row,value = prompt_row(text,cursor)
-    footer = []
-    if row is not None and (not value or cursor and cursor[1].strip()==lines[row].strip()):
-        footer = lines[row+1:]
-        lines = lines[:row]
-    thinking = None
-    while lines:
-        line = lines[-1].strip()
-        if not line or _RULE.fullmatch(line) and not _ART.search(line):
-            lines.pop()
-        elif _FOOTER.match(line) or _LIMIT.match(line) and (footer or row is not None or '%' in line):
-            footer.insert(0,lines.pop())
-        elif (info := parse_thinking_line(line)) is not None:
-            thinking = thinking or info
-            lines.pop()
-        elif thinking and line in ('●','⏺'):
-            lines.pop()
-        else:
-            break
-    pinned = []
-    voice = any(voice_status(provider,text) for provider in VOICE_KEYS) if footer else False
-    for raw in footer:
-        line = raw.strip()
-        if not line or _RULE.fullmatch(line) or voice and voice_control_row(line):
-            continue
-        if (info := parse_thinking_line(line)) is not None:
-            thinking = thinking or info
-            continue
-        line = strip_interrupt(line)
-        line = re.sub(r'^(?:← for .*?·\s*)?\? for shortcuts\s*','',line,flags=re.I)
-        if line and not line.lower().startswith(('esc to interrupt','ctrl+c to interrupt','shift+tab to cycle')) and line not in pinned:
-            pinned.append(line)
-    cleaned = transcript_lines(lines)
-    if not thinking and len(cleaned)<len(lines):
-        thinking = next((info for raw in reversed(lines[-8:]) if (info:=parse_thinking_line(raw))),None)
-    return '\n'.join(cleaned).strip('\n'),'   ·   '.join(pinned),thinking
-
-
-def transcript_lines(lines):
-    cleaned = []
-    fence = None
-    # Strip any live thinking spinner lines near the bottom of the screen too.
-    tail_floor = max(0,len(lines)-8)
-    for idx,raw in enumerate(lines):
-        line = raw.rstrip()
-        if line and raw.endswith('  '):
-            line += '  '
-        if fence:
-            if line.strip().startswith(fence):
-                fence = None
-        else:
-            if idx>=tail_floor and parse_thinking_line(line):
-                continue
-            if _RULE.fullmatch(line) and not _ART.search(line):
-                line = ''
-            is_list = line.startswith('• ') and any(lines[j].startswith('• ')
-                     for j in (idx-1,idx+1) if 0<=j<len(lines))
-            if not is_list:
-                line = re.sub(r'^[⏺●•]\ufe0f?\s+', '',line)
-            if line.strip().startswith(('```','~~~')):
-                fence = line.strip()[:3]
-        cleaned.append(line)
-    return cleaned
-
-
-def split_screen(text,cursor=None):
-    """Separate pinned CLI status from transcript text before tracking scrollback."""
-    body,pinned,_ = parse_screen(text,cursor)
-    return body,pinned
-
-
-def response(text,cursor=None):
-    return split_screen(text,cursor)[0]
-
-
-def input_field(screen,cursor):
-    """Extract the live editable prompt without duplicating any previous turns."""
-    screen,cursor = prompt_frame(screen,cursor)
-    rows = screen.rstrip().splitlines()
-    for i in range(len(rows)-1,-1,-1):
-        if _PROMPT.fullmatch(rows[i].strip()):
-            field = [rows[i].strip()]
-            for line in rows[i+1:]:
-                if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
-                    break
-                field.append(line.rstrip())
-            return '\n'.join(field).rstrip()
-    return ''
-
-
-def command_panel(screen,cursor):
-    # Kept for compatibility; LiveView prefers structured `approvals.parse_slash`.
-    parsed = approvals.parse_slash(screen,cursor)
-    if not parsed:
-        return '',screen.strip()
-    if not parsed.items:
-        return '› '+parsed.query,''
-    rows = []
-    for item in parsed.items:
-        prefix = '❯ ' if item.selected else '  '
-        rows.append(f'{prefix}{item.command}  {item.description}'.rstrip())
-    return '› '+parsed.query,'\n'.join(rows)
-
-
-_LIST_START = re.compile(r'^\s*(?:[-*•]\s+|\d+[.)]\s+|#{1,6}\s+|>\s|```|~~~|\||[❯›]\s|⎿|Bash\(|Read\(|Edit\(|Write\(|Update\(|Search\(|Task\(|[!$▶]\s|◇\s)')
-_TABLE_OR_BOX = re.compile(r'[│┃║╭╮╰╯┌┐└┘├┤┬┴┼─━═]|^\s*\|.*\|\s*$')
-
-
-def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
-    """Unwrap hard-wrapped terminal prose lines while preserving structured blocks.
-
-    Code fences, diffs, ASCII art, tables, headings, list starts, tool lines,
-    meta summaries and user prompt blocks keep their exact line breaks.
-    """
-    if not text or '\n' not in text:
-        return text
-    lines = text.split('\n')
-    wrap_at = max(16,(columns or 80)-6)
-    out = []
-    code = False
-    diff = False
-    in_user = False
-
-    def is_user_start(line):
-        if provider=='agy' and line.lstrip().startswith('> '):
-            return True
-        return bool(re.match(r'^\s*[❯›]\s+\S',line))
-
-    def is_special(line):
-        s = line.strip()
-        if not s:
-            return True
-        if _ART.search(line) or _TABLE_OR_BOX.search(line) or _RULE.fullmatch(s) or _META.match(s):
-            return True
-        if _LIST_START.match(line):
-            return True
-        return False
-
-    def propagate_color(a,b,merged):
-        if not colors:
-            return
-        ka,kb,km = line_key(a),line_key(b),line_key(merged)
-        if km not in colors:
-            c = colors.get(ka) or colors.get(kb)
-            if c:
-                colors[km] = c
-
-    for index,line in enumerate(lines):
-        fence = line.lstrip().startswith(('```','~~~'))
-        if fence:
-            code = not code
-            diff = code and line.strip()[3:].strip().lower() in ('diff','patch')
-            in_user = False
-            out.append(line)
-            continue
-        if code:
-            out.append(line)
-            continue
-        if line.startswith(('diff --git ','@@ ','--- ')):
-            diff = True
-            in_user = False
-            out.append(line)
-            continue
-        if diff:
-            if line.startswith(('+','-',' ','@@','index ','\\')):
-                out.append(line)
-                continue
-            diff = False
-        if is_user_start(line):
-            in_user = True
-            out.append(line)
-            continue
-        if in_user:
-            # Keep user multiline lines untouched so user-entered breaks remain crisp.
-            if line.strip() and (line.startswith(('  ','\t')) or (bg_lines and line_key(line) in bg_lines)) and not is_special(line):
-                out.append(line)
-                continue
-            in_user = False
-        if not out:
-            out.append(line)
-            continue
-        prev = out[-1]
-        ps = prev.rstrip()
-        cs = line.strip()
-        # Decide whether `line` is a hard-wrapped continuation of `prev`.
-        can_join = (
-            bool(ps.strip()) and bool(cs)
-            and not is_special(line)
-            and not _ART.search(prev) and not _TABLE_OR_BOX.search(prev)
-            and not _RULE.fullmatch(ps.strip()) and not _META.match(ps.strip())
-            and not re.match(r'^#{1,6}\s+',ps.lstrip())
-            and not ps.lstrip().startswith(('! ','$ ','▶ ','Bash(','⎿','> ','◇ '))
-            and not is_user_start(prev)
-            and not ps.endswith(('  ',':'))
-        )
-        if can_join:
-            first_word = cs.split(None,1)[0]
-            # Only the last physical row can be evidence of a hard wrap.
-            # A growing merged paragraph otherwise swallows every newline.
-            physical = lines[index-1]
-            near_edge = len(physical.rstrip())+min(14,len(first_word))+1>=wrap_at
-            if near_edge and not physical.endswith('  '):
-                hyphen = ps.endswith('-') and len(ps)>=2 and ps[-2].isalpha() and cs[0].islower()
-                url = (len(physical.rstrip())>=(columns or 80)-1 and re.search(r'https?://\S+$',ps))
-                merged = ps+cs if hyphen or url else ps+' '+cs
-                propagate_color(prev,line,merged)
-                out[-1] = merged
-                continue
-        out.append(line)
-    return '\n'.join(out)
-
-
-_TOKEN = re.compile(r'<(/?)(\w+)([^>]*)>|([^<]+)')
-_FONT = re.compile(r'color="?(#[0-9a-fA-F]{6})')
-_BG = re.compile(r'background-color:\s*(#[0-9a-fA-F]{6})',re.I)
-_BULLET = re.compile(r'^\s*[⏺●•]\ufe0f?\s+')
-
-
-def line_key(line):
-    return _BULLET.sub('',line).strip()
-
-
-def status_color(line,colors):
-    key = line_key(line)
-    if key in colors:
-        return colors[key]
-    if _LIMIT.match(key) and re.search(r'limit|quota',key,re.I):
-        return '#f4ad70'
-    return None
-
-
-def normalize_color(hexcode):
-    """Ensure preserved CLI colors remain legible on dark glass without dropping warm hues."""
-    r,g,b = (int(hexcode[i:i+2],16)/255 for i in (1,3,5))
-    lum = .2126*r+.7152*g+.0722*b
-    sat = max(r,g,b)-min(r,g,b)
-    if hexcode.lower() in ('#eeeeee','#ffffff','#d6dce5','#f5f7fc','#111111','#000000'):
-        return None
-    if lum < .16 and sat < .25:
-        return None
-    if lum < .32:
-        # Lift dark reds/oranges slightly so warnings pop clearly on dark glass.
-        boost = .34 / max(lum,.12)
-        r,g,b = (min(1.0,v*min(boost,1.65)) for v in (r,g,b))
-        return f'#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}'
-    return hexcode.lower()
-
-
-def readable(hexcode):
-    return normalize_color(hexcode) is not None
-
-
-def line_styles(markup,spans=None):
-    """Extract per-line foreground colors and non-default background markers from VTE HTML."""
-    fg_out = {}
-    bg_out = set()
-    fgs,bgs = [],[]
-    chars,fg_counts,bg_chars,total_chars = [],{},0,0
-    bold = italic = offset = 0
-    ranges = []
-
-    def finish():
-        nonlocal bg_chars,total_chars,offset
-        raw = ''.join(chars)
-        text = line_key(raw)
-        if spans is not None and text and ranges:
-            margin = raw.find(text)
-            runs = [(max(0,a-margin),min(len(text),b-margin),tag) for a,b,tag in ranges
-                    if b>margin and a<margin+len(text)]
-            if runs:
-                spans[text] = runs
-        offset = 0
-        ranges.clear()
-        total = sum(fg_counts.values())
-        if len(text)>=3 and total:
-            color,count = max(fg_counts.items(),key=lambda kv:kv[1])
-            if color and count>=.5*total:
-                norm = normalize_color(color)
-                if norm:
-                    fg_out[text] = norm
-        if len(text)>=1 and total_chars and bg_chars>=.5*total_chars:
-            bg_out.add(text)
-        chars.clear()
-        fg_counts.clear()
-        bg_chars = total_chars = 0
-
-    for m in _TOKEN.finditer(markup):
-        if m[4] is not None:
-            fg = next((c for c in reversed(fgs) if c),None)
-            bg = next((c for c in reversed(bgs) if c),None)
-            for part in re.split(r'(\n)',_html.unescape(m[4])):
-                if part=='\n':
-                    finish()
-                    continue
-                chars.append(part)
-                if spans is not None and part.strip():
-                    if bold:
-                        ranges.append((offset,offset+len(part),'bold'))
-                    if italic:
-                        ranges.append((offset,offset+len(part),'italic'))
-                    if fg and (ink:=normalize_color(fg)):
-                        ranges.append((offset,offset+len(part),ink))
-                offset += len(part)
-                weight = sum(1 for c in part if not c.isspace())
-                if weight:
-                    fg_counts[fg] = fg_counts.get(fg,0)+weight
-                    total_chars += weight
-                    if bg and bg.lower() not in ('#111111','#000000'):
-                        bg_chars += weight
-        elif m[2] in ('b','strong'):
-            bold = max(0,bold+(-1 if m[1] else 1))
-        elif m[2] in ('i','em'):
-            italic = max(0,italic+(-1 if m[1] else 1))
-        elif m[2] in ('font','span'):
-            if m[1]:
-                if m[2]=='font' and fgs:
-                    fgs.pop()
-                elif m[2]=='span' and bgs:
-                    bgs.pop()
-            else:
-                if m[2]=='font':
-                    found = _FONT.search(m[3])
-                    fgs.append(found[1] if found else None)
-                else:
-                    found = _BG.search(m[3])
-                    bgs.append(found[1] if found else None)
-    finish()
-    return fg_out,bg_out
-
-
-def line_colors(markup):
-    """Map each mostly single-colored screen line to its foreground color."""
-    return line_styles(markup)[0]
-
-
-class Scrollback:
-    """Keep lines pushed off an agent screen, ignoring full-screen repaints."""
-    def __init__(self):
-        self.previous = []
-        self.history = []
-        self.discarded = 0
-        self.columns = None
-        self.position = None
-        self.top = self.checked = None
-
-    def capture(self,text,columns,displaced=None):
-        lines = text.splitlines()
-        old = self.previous
-        if displaced is not None:
-            # The normal screen provides exact displaced rows, even if two
-            # successive visible screens do not overlap at all.
-            self.history.extend(displaced)
-        elif not lines:
-            return
-        elif columns==self.columns and old and lines!=old:
-            # Use the longest stable overlap, tolerating blanks and a changing tail.
-            for offset in range(len(old)):
-                if old[offset]!=lines[0]:
-                    continue
-                n = 0
-                while n<min(len(old)-offset,len(lines)) and lines[n]==old[offset+n]:
-                    n += 1
-                if (n>=2 and any(s.strip() for s in lines[:n]) or
-                        n==1 and len(lines[0].strip())>=12 and offset==len(old)-1):
-                    self.history.extend(old[:offset])
-                    break
-            else:
-                # A fresh user turn can replace the entire alternate screen.
-                if (old[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0].lstrip().startswith(('❯ ','› ','> ')) and lines[0] not in old
-                        and not any(line in old for line in lines if line.strip())):
-                    self.history.extend(old)
-        self.trim()
-        self.previous,self.columns = lines,columns
-
-    def trim(self):
-        if len(self.history)>50000:
-            self.discarded += len(self.history)-50000
-            self.history = self.history[-50000:]
-
-    def recover_codex(self,reply):
-        """Restore a lost prefix only when the visible grid matches the final reply."""
-        if not reply or not self.previous:
-            return False
-        rows = self.previous.copy()
-        while rows and (not rows[-1].strip() or _META.match(rows[-1].strip())):
-            rows.pop()
-        # Ignore presentation-only differences such as wrapping or Markdown
-        # emphasis. A short/common ending is insufficient to identify a reply.
-        def key(text):
-            return re.sub(r'[\s`*#•]+','',text)
-        suffix = key('\n'.join(rows))
-        source = key(reply)
-        if len(suffix)<128 or len(source)<=len(suffix) or not source.endswith(suffix):
-            return False
-        missing = source[:-len(suffix)]
-        prior = key('\n'.join(self.history[-len(reply.splitlines())-4:]))
-        if prior.endswith(missing) or source.count(suffix)>1:
-            return False
-        # Only insert whole missing rows. Don't splice words from the log
-        # into the middle of a live, partially wrapped terminal row.
-        head = []
-        size = 0
-        for line in reply.splitlines():
-            size += len(key(line))
-            if size>len(missing):
-                break
-            head.append(line)
-        if not head:
-            return False
-        # The beginning may already have scrolled into Relay's own history.
-        common = 0
-        for i,line in enumerate(reversed(self.history[-len(head):]),1):
-            if key(line)==key(head[0]) and key('\n'.join(self.history[-i:]))==key('\n'.join(head[:i])):
-                common = i
-        if common>=len(head):
-            return False
-        self.history.extend(head[common:])
-        self.trim()
-        return True
-
-
-    def update(self,text,columns):
-        self.capture(text,columns)
-        return '\n'.join(self.history+text.splitlines())
 
 
 class PromptEditor(Gtk.TextView):
@@ -696,6 +69,7 @@ class LiveView(Gtk.Box):
         details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2,valign=Gtk.Align.CENTER)
         self.call_label = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END,width_chars=19)
         self.call_label.add_css_class('call-status')
+        self.call_title = fx.Scramble(self.call_label)
         details.append(self.call_label)
         self.call_detail = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END)
         self.call_detail.add_css_class('call-detail')
@@ -706,7 +80,7 @@ class LiveView(Gtk.Box):
         self.call_mute.connect('clicked',lambda *_: window.voice_action('mute'))
         self.call_bar.append(self.call_mute)
         end = fx.icon_control(Gtk.Button(tooltip_text='End voice call',focus_on_click=False))
-        end.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons/hangup.svg')))
+        end.set_child(Gtk.Image.new_from_file(str(ICONS/'hangup.svg')))
         end.add_css_class('stop-btn')
         end.connect('clicked',lambda *_: window.voice_action('end'))
         self.call_bar.append(end)
@@ -886,20 +260,20 @@ class LiveView(Gtk.Box):
             key = 'F8' if self.brand.provider=='codex' else 'F6'
             self.call_start = fx.icon_control(Gtk.Button(focus_on_click=False,
                 tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Audio handled by the provider'))
-            self.call_start.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons/call-start.svg')))
+            self.call_start.set_child(Gtk.Image.new_from_file(str(ICONS/'call-start.svg')))
             self.call_start.add_css_class('send-btn')
             self.call_start.connect('clicked',lambda *_: window.voice_action('start'))
             line.append(self.call_start)
         self.stop_btn = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,visible=False,
                                    tooltip_text='Stop task  Esc')
-        self.stop_btn.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'stop.svg')))
+        self.stop_btn.set_child(Gtk.Image.new_from_file(str(ICONS/'stop.svg')))
         fx.icon_control(self.stop_btn)
         self.stop_btn.add_css_class('stop-btn')
         self.stop_btn.connect('clicked',lambda *_: window.stop_live())
         line.append(self.stop_btn)
         self.insert = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,
                                  tooltip_text='Send  Enter')
-        self.insert.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'send.svg')))
+        self.insert.set_child(Gtk.Image.new_from_file(str(ICONS/'send.svg')))
         fx.icon_control(self.insert)
         self.insert.add_css_class('send-btn')
         self.insert.connect('clicked',lambda *_: window.send_live())
@@ -1157,30 +531,60 @@ class LiveView(Gtk.Box):
             self.orb.show_state(None,False)
             return
         muted = call.state=='Muted'
-        title = call.label
-        if muted and call.paused and not call.pending:
+        title = orb = call.label
+        # The call bar stands in for the thinking pill during a call.
+        work = self.agent_activity()
+        if call.warning:
+            orb = 'Check mic'
+        elif muted and call.paused and not call.pending:
             title = 'Muted on switch'
+        elif work and not call.pending and call.state not in ('Muted','Speaking'):
+            title,orb = work[0],'Thinking'
         elif title=='Live':
             title = 'Voice connected'
         elif title=='Heard':
             title = 'Heard you'
-        self.orb.show_state('Check mic' if call.warning else call.label,animate)
+        self.orb.show_state(orb,animate)
         elapsed = max(0,int(time.monotonic()-call.since)) if call.state else 0
-        detail = f'{self.brand.name}  ·  {elapsed//60:02d}:{elapsed%60:02d}'
-        if self.call_label.get_text()!=title:
-            self.call_label.set_text(title)
+        detail = '  ·  '.join([self.brand.name,f'{elapsed//60:02d}:{elapsed%60:02d}']+(work[1] if work else []))
+        self.call_title.set_text(title,animate)
         if self.call_detail.get_text()!=detail:
             self.call_detail.set_text(detail)
+            self.call_detail.set_tooltip_text(detail)
         mute = 'Unmute microphone' if muted else 'Mute microphone'
         if self.call_mute.get_tooltip_text()!=mute:
             icon = 'mic-muted.svg' if muted else 'mic.svg'
-            self.call_mute.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/icon)))
+            self.call_mute.set_child(Gtk.Image.new_from_file(str(ICONS/icon)))
             self.call_mute.set_tooltip_text(mute)
             self.call_mute.update_property([Gtk.AccessibleProperty.LABEL],[mute])
-        self.call_bar.set_tooltip_text('Muted when you switched away. Unmute to resume.' if call.paused and muted
-            else 'Voice state reported by '+self.brand.name+'. Switching away requests mute.')
+        self.call_bar.set_tooltip_text('Muted while you were away. Relay unmutes it when you return.'
+            if call.paused and muted else
+            'Voice state reported by '+self.brand.name+'. Switching away mutes until you return.')
         self.call_bar.set_sensitive(not self.session.direct and not call.pending and
                                     not self.sending and self.session.state!='approval')
+
+    def agent_activity(self,now=None):
+        """The verb and details for agent work, or None when idle.
+
+        Shared by the thinking pill and, during a call, the call bar."""
+        state = self.session.state
+        delivering = self.sending or (now or GLib.get_monotonic_time())<self.sent_until
+        if (not (state=='working' or delivering) or state in ('approval','failed')
+                or self.session.direct):
+            return None
+        if delivering:
+            return 'Sending',[]
+        now = now or GLib.get_monotonic_time()
+        info = self.thinking_info
+        seconds = (now-self.started_work)//1000000 if self.started_work else 0
+        parts = []
+        if info and info.elapsed:
+            parts.append(info.elapsed)
+        elif seconds:
+            parts.append(f'{seconds//60}:{seconds%60:02d}')
+        if info and info.tokens:
+            parts.append(info.tokens)
+        return (info.verb if info and info.verb else 'Thinking'),parts
 
     def indicator(self):
         now = GLib.get_monotonic_time()
@@ -1198,26 +602,17 @@ class LiveView(Gtk.Box):
             self.sent_until = 0
         delivering = self.sending or now<self.sent_until
         pill = voice or (working or delivering) and state not in ('approval','failed')
-        pill = bool(pill) and not self.session.direct
+        # During a native call the call bar carries this status instead.
+        in_call = bool(self.session.voice_call.state or self.session.voice_call.pending)
+        pill = bool(pill) and not self.session.direct and not (in_call and not voice)
         self.pill.set_shown(pill,animate)
         if voice=='listening':
             words,meta = 'Listening',self.voice.status()
         elif voice=='transcribing':
             words,meta = 'Transcribing',''
-        elif delivering:
-            words,meta = 'Sending',''
         else:
-            seconds = (now-self.started_work)//1000000 if self.started_work else 0
-            words = self.thinking_info.verb if self.thinking_info and self.thinking_info.verb else 'Thinking'
-            parts = []
-            if self.thinking_info and self.thinking_info.elapsed:
-                parts.append(self.thinking_info.elapsed)
-            elif seconds:
-                parts.append(f'{seconds//60}:{seconds%60:02d}')
-            if self.thinking_info and self.thinking_info.tokens:
-                parts.append(self.thinking_info.tokens)
-            parts.append('Esc to stop')
-            meta = '  ·  '.join(parts)
+            words,parts = self.agent_activity(now) or ('Thinking',[])
+            meta = '  ·  '.join(parts+([] if delivering else ['Esc to stop']))
         self.pill_meta.set_text(meta)
         self.pill_meta.set_tooltip_text(meta or None)
         if words!=self.pill_words or not animate:
@@ -1237,7 +632,7 @@ class LiveView(Gtk.Box):
             else:
                 self.mic.remove_css_class('recording')
             icon = 'stop.svg' if recording else 'mic.svg'
-            self.mic.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/icon)))
+            self.mic.set_child(Gtk.Image.new_from_file(str(ICONS/icon)))
             self.mic.update_property([Gtk.AccessibleProperty.LABEL],['Stop and transcribe' if recording else 'Dictate locally'])
             self.mic.set_tooltip_text('Stop and transcribe  Ctrl Shift D' if recording else
                                       'Dictate locally  Ctrl Shift D')
@@ -1399,7 +794,7 @@ class LiveView(Gtk.Box):
         if mode=='slash':
             screen,cursor = prompt_frame(screen,cursor)
         palette = approvals.parse_slash(screen,cursor) if mode=='slash' else None
-        if mode=='slash' and not palette and not detected_menu and not agy_prompt.needs_terminal(screen):
+        if mode=='slash' and not palette and not detected_menu and not antigravity.needs_terminal(screen):
             # Start the grace period on the missing frame, even if the user
             # paused for a long time before pressing the next arrow.
             now = GLib.get_monotonic_time()
@@ -1412,9 +807,14 @@ class LiveView(Gtk.Box):
         if self.slash_retry:
             GLib.source_remove(self.slash_retry)
             self.slash_retry = None
+        if not palette and cli_owns_screen(screen,cursor,self.brand):
+            # Keep the last readable transcript rather than drawing the CLI's
+            # own screen as text, and hand that screen its keys if it stays.
+            self.window.cli_screen(self.session)
+            return False
         if palette and (palette.items or not detected_menu):
             self.slash_grace = None
-        elif detected_menu is not None or agy_prompt.needs_terminal(screen):
+        elif detected_menu is not None or antigravity.needs_terminal(screen):
             mode = 'choice'
         elif mode=='slash':
             mode = None if prompt_is_empty(screen,cursor,self.brand) else 'input'
@@ -1856,7 +1256,13 @@ class LiveView(Gtk.Box):
         adj = self.scroll.get_vadjustment()
         self._programmatic_scroll = True
         try:
-            adj.set_value(max(0.0,adj.get_upper()-adj.get_page_size()-remaining))
+            target = max(0.0,adj.get_upper()-adj.get_page_size()-remaining)
+            adj.set_value(target)
+            # When a transcript shrinks below one page, GTK clamps the
+            # adjustment to 0 without moving the TextView's own offset,
+            # hiding the first lines until something else scrolls it.
+            if target==0 and self.output.get_visible_rect().y>0:
+                adj.emit('value-changed')
         finally:
             self._programmatic_scroll = False
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-import chats
+from relay.data import chats
 
 
 @dataclass(frozen=True)

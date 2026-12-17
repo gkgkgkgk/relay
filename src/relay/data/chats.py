@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import actions
+from relay.agents import actions
 import os
 from pathlib import Path
 import re

@@ -1,5 +1,5 @@
 import unittest
-from agy_prompt import is_placeholder,needs_terminal
+from relay.agents.antigravity import is_placeholder,needs_terminal
 
 
 class AntigravityTest(unittest.TestCase):

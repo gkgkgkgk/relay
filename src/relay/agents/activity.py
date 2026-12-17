@@ -1,6 +1,6 @@
 from pathlib import Path
 import re
-import approvals
+from relay.agents import approvals
 from dataclasses import dataclass
 
 ATTENTION = {'approval', 'waiting', 'failed'}
@@ -140,6 +140,10 @@ class VoiceCall:
     def needs_mute(self):
         return (self.state not in (None,'Muted','Connecting','Live') and not self.pending
                 and self.warning!='Mute unconfirmed')
+
+    def needs_resume(self):
+        """Only a mute Relay made on a switch is undone, and never retried."""
+        return self.state=='Muted' and self.paused and not self.pending and not self.warning
 
 
 def foreground(pid):

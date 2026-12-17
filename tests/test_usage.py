@@ -7,8 +7,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-import chats
-import usage
+from relay.data import chats
+from relay.data import usage
 
 
 class UsageAndResumeTest(unittest.TestCase):

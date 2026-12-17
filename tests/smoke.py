@@ -1,13 +1,16 @@
 import os
 import sys
+from pathlib import Path as _Path
+sys.path.insert(0,str(_Path(__file__).resolve().parent.parent/'src'))
 import subprocess
 if os.environ.get('RELAY_TEST_PACKAGE'):
-    sys.path.insert(0,'result/lib/relay')
+    sys.path.insert(0,'result/lib/python')
 import tempfile
 test_state = tempfile.TemporaryDirectory()
 os.environ['XDG_STATE_HOME'] = test_state.name
-from app import Relay, GLib, Gtk, Path, Vte, content
-from activity import infer
+from relay import ICONS
+from relay.app import Relay, GLib, Gtk, Path, Vte, content
+from relay.agents.activity import infer
 assert infer('text')=='unknown'
 assert infer('Would you like to run this command?\n› 1. Yes, proceed')=='approval'
 assert infer('Esc to interrupt')=='working'
@@ -134,13 +137,13 @@ def steps():
     yield 900
     app.poll()
     w.new()
-    app.open_path('bin')
+    app.open_path('tests')
     yield 600
     assert len(app.projects)==2 and len(w.sessions)==2
-    other = app.projects[Path.cwd()/'bin']
+    other = app.projects[Path.cwd()/'tests']
     assert w.accent!=other.accent
     assert app.library.accent(w.path)==w.accent
-    from app import Gdk
+    from relay.app import Gdk
     ctrl = Gdk.ModifierType.CONTROL_MASK
     other.key(None,Gdk.KEY_Alt_L,0,0)
     yield 180
@@ -191,8 +194,15 @@ def steps():
     app.poll()
     assert a.state=='failed'
     yield 200
-    assert 'Relay' in content('README.md').get_text()
-    assert content('icons/sidebar-show.svg').get_paintable()
+    readme = content('README.md')
+    parts = []
+    child = readme.get_first_child()
+    while child:
+        parts.append(child); child = child.get_next_sibling()
+    # The README's screenshots embed as pictures between its text blocks.
+    assert 'Relay' in parts[0].get_text()
+    assert sum(isinstance(x,Gtk.Picture) for x in parts)==2, [type(x).__name__ for x in parts]
+    assert content(str(ICONS/'sidebar-show.svg')).get_paintable()
     w.show_file('README.md')
     yield 100
     assert w.reader is not None
@@ -231,14 +241,14 @@ def steps():
     assert not w.reader and w.panel_window.get_title()=='Find in scrollback'
     w.dismiss_panels()
     assert w.overlay.get_child().is_sensitive()
-    import chats
+    from relay.data import chats
     from unittest.mock import patch
     from uuid import uuid4
     saved_path = os.environ['PATH']
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,PATH=''):
         os.environ['PATH'] = tmp+':'+saved_path
         from gi.repository import GdkPixbuf
-        icon=GdkPixbuf.Pixbuf.new_from_file_at_scale('icons/folder-open.svg',128,128,True)
+        icon=GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ICONS/'folder-open.svg'),128,128,True)
         icon.savev(str(Path(tmp)/'example.png'),'png',[],[])
         for provider in ('claude','codex','agy'):
             exe = Path(tmp)/provider
@@ -311,27 +321,54 @@ sleep 10
                     screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
                     src.update()
                     assert src.call=='Muted' and src.voice_call.paused
-                    if codex:
-                        focused.return_value = True
-                        w.focus_changed()
-                    else:
-                        w.select(src)
-                        view = w.composer
+                    def away():
+                        if codex:
+                            focused.return_value = False
+                            w.focus_changed()
+                        else:
+                            w.select(w.sessions[1])
+                    def back():
+                        if codex:
+                            focused.return_value = True
+                            w.focus_changed()
+                        else:
+                            w.select(src)
+                        return w.composer
+                    view = back()
+                    src.update()
                     src.update()
                     view.indicator()
-                    assert feed.call_count==2 and view.orb.state=='Muted'
-                    assert view.call_label.get_text()=='Muted on switch'
+                    # Returning undoes Relay's own mute once, never a second time per poll.
+                    assert feed.call_count==3 and src.call_pending=='unmute'
+                    feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
+                    assert view.call_title.target=='Unmuting…'
+                    screen.return_value = prompt+'\n'+live
+                    src.update()
+                    view.indicator()
+                    assert src.call=='Listening' and not src.call_pending and not src.voice_call.paused
+                    # A mute you choose stays on across a switch.
+                    view.call_mute.emit('clicked')
+                    assert feed.call_count==4
+                    screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
+                    src.update()
+                    assert src.call=='Muted' and not src.voice_call.paused
+                    away()
+                    src.update()
+                    view = back()
+                    src.update()
+                    view.indicator()
+                    assert feed.call_count==4 and view.orb.state=='Muted'
                     if os.environ.get('SHOT') and not codex:
                         yield 140
                         subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-call-muted.png'],check=True)
                     view.call_mute.emit('clicked')
-                    screen.return_value = prompt+'\n'+live
+                    screen.return_value = transcript+prompt+'\n'+live
                     src.update()
                     view.indicator()
-                    assert feed.call_count==3 and src.call=='Listening'
+                    assert feed.call_count==5 and src.call=='Listening'
                     view.call_bar.get_last_child().emit('clicked')
                     feed.assert_called_with(b'\x1b[19~' if codex else b'\x1b')
-                    assert view.call_label.get_text()=='Ending…'
+                    assert view.call_title.target=='Ending…'
                     if not codex:
                         screen.return_value = '🎤 Stopped voice chat · 00:01\n'+prompt+'\n'+live
                         src.update()
@@ -403,7 +440,7 @@ sleep 10
                     assert 'Earlier reply' in view.last and '1. Yes' not in view.last
                     # Confirm from another window and from the keyboard with a fake PTY.
                     with patch.object(src,'screen',return_value=screen.return_value), patch.object(src.term,'feed_child') as feed:
-                        import approvals
+                        from relay.agents import approvals
                         previous = other.active
                         compact = other.approval_card(src,compact=True,menu=view.current_menu)
                         compact.get_last_child().get_first_child().get_child().emit('clicked')
@@ -453,7 +490,7 @@ sleep 10
                 recorder = Path(tmp)/'audio-fixture'
                 recorder.write_text('#!'+sys.executable+'\nimport sys,time,signal\nsignal.signal(signal.SIGINT,lambda *_:sys.exit())\nwhile True:\n sys.stdout.buffer.write(bytes([0,8,0,248])*400)\n sys.stdout.flush()\n time.sleep(.05)\n')
                 recorder.chmod(0o700)
-                with patch.dict(os.environ,RELAY_RECORDER=str(recorder),RELAY_VOICE_MODEL=str(recorder)), patch('dictation.transcribe',return_value='Mic test') as transcribe:
+                with patch.dict(os.environ,RELAY_RECORDER=str(recorder),RELAY_VOICE_MODEL=str(recorder)), patch('relay.ui.dictation.transcribe',return_value='Mic test') as transcribe:
                     view.mic.emit('clicked')
                     yield 1250
                     assert view.voice.recording and view.waveform.get_mapped()
@@ -652,7 +689,7 @@ sleep 10
             app.poll()
             if provider!='claude':
                 view.attachments.clear()
-            import attachments
+            from relay.ui import attachments
             expected = attachments.payload(src,'What should I test next?')
             view.indicator()
             view.actions()
@@ -752,7 +789,7 @@ sleep 10
                 assert w.composer.last.splitlines()[-140:]==lines, (alternate,len(w.composer.last))
                 w.remove(w.active)
                 start.unlink()
-    w.new([os.environ['SHELL'],'-c','echo "$ echo relay-run-ok"; sleep 8'],w.path/'bin')
+    w.new([os.environ['SHELL'],'-c','echo "$ echo relay-run-ok"; sleep 8'],w.path/'tests')
     yield 450
     src = w.active
     clipboard = w.get_clipboard()
@@ -764,7 +801,7 @@ sleep 10
     cmd = w.active
     assert 'relay-run-ok' in cmd.term.get_text_format(Vte.Format.TEXT)
     assert cmd.pid and cmd.argv is None
-    assert cmd.directory()==w.path/'bin'
+    assert cmd.directory()==w.path/'tests'
     contents = []
     clipboard.read_text_async(None, lambda c,res:contents.append(c.read_text_finish(res)))
     yield 150
@@ -793,7 +830,7 @@ sleep 10
     with tempfile.TemporaryDirectory() as tmp:
         from gi.repository import GdkPixbuf
         root=Path(tmp)
-        pix=GdkPixbuf.Pixbuf.new_from_file_at_scale('icons/folder-open.svg',128,128,True)
+        pix=GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ICONS/'folder-open.svg'),128,128,True)
         pix.savev(str(root/'folder.png'),'png',[],[])
         report = root/'report.md'
         report.write_text('# Session report\n\n**Relay** ran the tests. Here is the `folder.png` asset.\n\n'
@@ -872,7 +909,7 @@ sleep 10
             assert args[:2]==['--resume',items[1].id] and 'Relay handoff' in args[-1]
             assert w.active.chat==items[1]
             w.remove(w.active)
-            from archive import FORTNIGHT
+            from relay.data.archive import FORTNIGHT
             recovery = chats.Chat('codex',str(uuid4()),w.path,'Previous design',1,None,'Recovery fixture')
             app.library.sync(w.path,[recovery],now=1)
             app.library.sync(w.path,[recovery],now=1+2*FORTNIGHT)
