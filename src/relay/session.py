@@ -1,4 +1,6 @@
 """One terminal tab: its shell or agent process, state, draft and voice call."""
+import itertools
+import json
 import os
 from pathlib import Path
 import signal
@@ -17,11 +19,33 @@ from relay.ui import fx
 from relay.ui.motion import CursorGlide
 from relay.ui.widgets import box, brand_mark, color, dot, label
 
+_TAB_IDS = itertools.count(1)
+
+
+def _with_note(arg):
+    """Add Relay's connection note to Codex instructions Relay passes itself."""
+    from relay.connection import AGENT_NOTE
+    if not arg.startswith('developer_instructions='):
+        return arg
+    try:
+        text = json.loads(arg.split('=',1)[1])
+    except ValueError:
+        return arg
+    return 'developer_instructions='+json.dumps(text+'\n\n'+AGENT_NOTE,ensure_ascii=False)
+
 
 class Session:
     def __init__(self, window, argv=None, cwd=None, chat=None, title=""):
         self.window = window
         self.pid = None
+        # Names this tab to its agents' Relay connection.
+        self.key = uuid.uuid4().hex[:12]
+        # A short public id agents can name tabs by. The key stays private.
+        self.tab_id = next(_TAB_IDS)
+        self.relay_calls = []
+        self.opened_by = None       # the agent tab that asked Relay to open this one
+        self.opened_tabs = []       # when this tab's agent opened others
+        self.displays = []          # what this tab's agent showed the user, oldest first
         self.alias = title
         self.chat = chat
         self.cwd = cwd or window.path
@@ -33,7 +57,10 @@ class Session:
         self.status = Path(window.app.runtime.name)/uuid.uuid4().hex
         self.term = t = Vte.Terminal(hexpand=True, vexpand=True)
         t.set_cursor_shape(Vte.CursorShape.IBEAM)
-        self.view = t
+        # A terminal shared with agents carries a small pill in its corner.
+        self.view = Gtk.Overlay(child=t)
+        self.link_pill = None
+        self.link_glow = None
         self.glide = CursorGlide(t,enabled=lambda: not self.argv and
                                  self.name in ('bash','zsh','sh','fish','dash','nu','ksh'))
         self.draft = Gtk.TextBuffer()
@@ -42,8 +69,6 @@ class Session:
         self.voice_check = None
         self.dropped = {}
         self.image_refs = []
-        self.read_size = 15
-        self.read_family = 1
         self.direct = None
         # The CLI is showing its own interactive screen in the real terminal.
         self.scrollback = parsing.Scrollback()
@@ -74,7 +99,6 @@ class Session:
         self.last_work = 0
         self.reply_pending = False
         self.resume_seen = None
-        self.animate = True
         self.draft.connect('changed', self._draft_edited)
         t.set_scrollback_lines(50000)
         t.set_allow_hyperlink(True)
@@ -306,10 +330,21 @@ class Session:
         return False
 
     def spawn(self):
-        env = ['RELAY_STATUS_FILE='+str(self.status), 'COLORTERM=truecolor',
-               'PATH='+str(ROOT/'bin')+':'+os.environ['PATH']]
+        path = str(ROOT/'bin')+':'+os.environ.get('PATH','')
+        env = ['RELAY_STATUS_FILE='+str(self.status), 'COLORTERM=truecolor']
+        connection = self.window.app.connection
+        if connection:
+            # Agents started here reach Relay through its connection.
+            env += [f'{k}={v}' for k,v in connection.env(self).items()]
+            path = str(ROOT/'bin'/'connect')+':'+path
+        env.append('PATH='+path)
         shell = os.environ.get('SHELL') or '/bin/sh'
-        self.term.spawn_async(Vte.PtyFlags.DEFAULT, str(self.cwd), self.argv or [shell], env,
+        argv = self.argv or [shell]
+        if connection and argv[0] in ('claude','codex'):
+            # Agents Relay starts itself go through the same wrappers as typed ones.
+            argv = [str(ROOT/'bin'/'connect'/argv[0]),*argv[1:]]
+            argv = [_with_note(a) for a in argv]
+        self.term.spawn_async(Vte.PtyFlags.DEFAULT, str(self.cwd), argv, env,
                       GLib.SpawnFlags.SEARCH_PATH, None, None, -1, None, self.started, None)
 
     def link(self, gesture, n, x, y):
@@ -317,6 +352,19 @@ class Session:
             uri = self.term.check_hyperlink_at(x,y)
             if uri and uri.startswith(('https://','http://')):
                 Gtk.UriLauncher(uri=uri).launch(self.window, None, None)
+
+    # Text and motion are Relay-wide settings, shared by every chat.
+    @property
+    def read_size(self):
+        return self.window.app.prefs.read_size
+
+    @property
+    def read_family(self):
+        return self.window.app.prefs.read_family
+
+    @property
+    def animate(self):
+        return self.window.app.prefs.animate
 
     @property
     def brand(self):
@@ -353,6 +401,10 @@ class Session:
             self.argv = self.chat = None
             self.glide.cancel()
             self.alias = ''
+            self.queue.clear()
+            self.queue_paused = False
+            self.dropped.clear()
+            self.image_refs.clear()
             code = os.waitstatus_to_exitcode(status)
             term.feed(f'\r\n[Process exited with status {code}]\r\n'.encode())
             GLib.idle_add(self.restart)
@@ -373,6 +425,19 @@ class Session:
             except OSError:
                 pass
         return self.cwd
+
+    def cleanup(self):
+        if self.settle is not None:
+            GLib.source_remove(self.settle)
+            self.settle = None
+        if self.voice_check is not None:
+            GLib.source_remove(self.voice_check)
+            self.voice_check = None
+        self.glide.cancel()
+        try:
+            self.status.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def stop(self, pid=None):
         if pid or self.pid:
@@ -428,6 +493,8 @@ class Session:
             self.colors.clear()
             self.ansi.clear()
             self.bg_lines.clear()
+            self.live_bg.clear()
+            self.live_colors.clear()
             self.sent_lines.clear()
             self.confirmed = None
             self.direct = None
@@ -468,8 +535,77 @@ class Session:
             self.settle = None
         return menu_changed or old_call!=self.voice_call.label or old != (self.name, self.state)
 
-    def row(self, subtitle=False):
+    def shared_with(self):
+        """Links from agents to this terminal, newest first."""
+        conn = self.window.app.connection
+        if not conn or self.brand:
+            return []
+        return [l for l in reversed(conn.links_of(self)) if l.term is self]
+
+    def render_links(self):
+        """The corner pill: which agents can view or use this terminal.
+        Click it to change that or go to the agent."""
+        from relay.ui import links as link_ui
+        shared = self.shared_with()
+        drawn = tuple((l.agent.tab_id,l.agent.title,l.level) for l in shared)
+        if drawn==getattr(self,'links_drawn',()) and (self.link_pill is None or
+                                                     self.link_pill.get_visible()==bool(shared)):
+            return
+        self.links_drawn = drawn
+        if not shared:
+            if self.link_pill:
+                self.link_pill.set_visible(False)
+            return
+        if self.link_pill is None:
+            pill = self.link_pill = Gtk.MenuButton(halign=Gtk.Align.END,valign=Gtk.Align.START,
+                                                   has_frame=False,can_focus=False)
+            pill.add_css_class('link-pill')
+            pop = Gtk.Popover(has_arrow=False)
+            pop.add_css_class('link-pop')
+            pill.set_popover(pop)
+            self.view.add_overlay(pill)
+        pill = self.link_pill
+        pill.set_visible(True)
+        on = [l for l in shared if l.level!='off']
+        marks = box(spacing=4)
+        marks.append(Gtk.Image(file=str(ICONS/'relay-mark.svg'),pixel_size=11))
+        for l in on[:3]:
+            marks.append(link_ui.mark(l.agent.brand))
+        if not on:
+            marks.append(label('Off','small'))
+        pill.set_child(marks)
+        if on:
+            pill.remove_css_class('off')
+        else:
+            pill.add_css_class('off')
+            pill.remove_css_class('fresh')
+        pill.set_tooltip_text('\n'.join(f'{l.agent.title} · {link_ui.agent_name(l)} '
+                                         f'{link_ui.LEVEL_HELP[l.level]}' for l in shared))
+        pop = pill.get_popover()
+        body = box(True,spacing=6)
+        body.append(label('Agents with access to this terminal','relay-log-title'))
+        for l in shared:
+            body.append(link_ui.link_row(self.window.app.connection,l,self,pop))
+        pop.set_child(body)
+
+    def glow_links(self):
+        """The pill brightens while an agent reads or types here."""
+        if not self.link_pill or self.link_pill.has_css_class('off'):
+            return
+        self.link_pill.add_css_class('fresh')
+        if self.link_glow:
+            GLib.source_remove(self.link_glow)
+        def settle():
+            self.link_glow = None
+            if self.link_pill:
+                self.link_pill.remove_css_class('fresh')
+            return False
+        self.link_glow = GLib.timeout_add(1400,settle)
+
+    def row(self, subtitle=False, index=None):
         row = box(spacing=9)
+        if index is not None:
+            row.append(label(str(index),'tab-num',valign=Gtk.Align.CENTER))
         brand = self.brand
         if brand:
             row.append(brand_mark(brand))
@@ -507,6 +643,14 @@ class Session:
             away = self.window.active is not self or not self.window.is_active()
             if self.voice_call.warning or (away and not muted and not self.call_pending):
                 row.append(label('Check mic','voice-warning'))
+        shared = [l for l in self.shared_with() if l.level!='off']
+        if shared:
+            from relay.ui import links as link_ui
+            marks = box(spacing=2,valign=Gtk.Align.CENTER)
+            marks.add_css_class('link-marks')
+            for l in shared[:3]:
+                marks.append(link_ui.mark(l.agent.brand,'x-small'))
+            row.append(marks)
         if self.unread and self.state not in ATTENTION:
             row.append(fx.unread_mark(brand.accent if brand else self.window.accent))
         return row

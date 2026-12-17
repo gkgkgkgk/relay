@@ -483,3 +483,153 @@ class InteractionTests(unittest.TestCase):
         quiet = dictation.level(array.array('h',[150,-150]*100).tobytes())
         loud = dictation.level(array.array('h',[7000,-7000]*100).tobytes())
         self.assertTrue(0 < quiet < loud <= 1)
+
+    def test_edit_queued_restores_text_and_attachments_to_draft(self):
+        draft = Gtk.TextBuffer()
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp)/'shot.png'
+            img.write_bytes(b'png')
+            ref = f'"{img}"'
+            item = {'id':'q1','text':'Check the diff','payload':'Check the diff '+ref,
+                    'refs':[ref],'files':{ref:img},'preview':'Check the diff [1 image]'}
+            s = NS(queue=[item],queue_paused=True,draft=draft,dropped={})
+            restored = []
+            view = NS(session=s,attachments=NS(restore=lambda r,p:restored.append((r,p))),
+                      render_queue=Mock(),editor=Mock())
+            w = NS(composer=view,notice=Mock())
+            Project.edit_queued(w,s,'q1')
+            self.assertEqual(s.queue,[])
+            self.assertFalse(s.queue_paused)
+            self.assertEqual(draft.get_text(*draft.get_bounds(),True),'Check the diff')
+            self.assertEqual(restored,[(ref,img)])
+            view.render_queue.assert_called_once()
+            view.editor.grab_focus.assert_called_once()
+            # Existing draft text is preserved when pulling another queued item back.
+            s.queue.append({'id':'q2','text':'First part','payload':'First part','refs':[],'files':{},'preview':'First part'})
+            Project.edit_queued(w,s,'q2')
+            self.assertEqual(draft.get_text(*draft.get_bounds(),True),'First part\nCheck the diff')
+
+    def test_live_view_inline_find_highlights_and_steps(self):
+        buf = Gtk.TextBuffer()
+        buf.set_text('Alpha beta\nALPHA gamma\nalpha delta')
+        find_tag = buf.create_tag('find_match')
+        cur_tag = buf.create_tag('find_current')
+        entry = Gtk.Entry()
+        count = Gtk.Label()
+        prev_btn,next_btn = Gtk.Button(),Gtk.Button()
+        bar = Gtk.Box(visible=True)
+        jump = Gtk.Button(visible=False)
+        adj = Gtk.Adjustment(value=0,lower=0,upper=100,page_size=100)
+        v = NS(buf=buf,find_tag=find_tag,find_current_tag=cur_tag,find_entry=entry,
+               find_count=count,find_prev=prev_btn,find_next=next_btn,find_bar=bar,
+               find_matches=[],find_idx=-1,follow=True,unseen_output=False,scroll_revision=0,
+               stop_wheel=Mock(),output=Mock(),scroll=NS(get_vadjustment=lambda:adj),
+               jump_btn=jump,focus_input=Mock())
+        v.update_jump = lambda: live_view.LiveView.update_jump(v)
+        v._highlight_find = lambda scroll: live_view.LiveView._highlight_find(v,scroll)
+        entry.set_text('alpha')
+        live_view.LiveView.update_find(v,scroll=True)
+        self.assertEqual(len(v.find_matches),3)
+        self.assertEqual(count.get_text(),'1 / 3')
+        self.assertFalse(v.follow)
+        live_view.LiveView.step_find(v,1)
+        self.assertEqual(count.get_text(),'2 / 3')
+        live_view.LiveView.step_find(v,-2)
+        self.assertEqual(count.get_text(),'3 / 3')
+        live_view.LiveView.close_find(v)
+        self.assertFalse(bar.get_visible())
+        self.assertEqual(v.find_matches,[])
+        v.focus_input.assert_called_once()
+
+    def test_live_view_jump_pill_tracks_scroll_and_new_output(self):
+        adj = Gtk.Adjustment(value=100,lower=0,upper=600,page_size=200)
+        jump = Gtk.Button(label='↓ Jump to bottom',visible=False)
+        v = NS(scroll=NS(get_vadjustment=lambda:adj),follow=False,unseen_output=False,
+               jump_btn=jump,to_bottom=Mock(),focus_input=Mock())
+        v.update_jump = lambda: live_view.LiveView.update_jump(v)
+        live_view.LiveView.update_jump(v)
+        self.assertTrue(jump.get_visible())
+        self.assertEqual(jump.get_label(),'↓ Jump to bottom')
+        self.assertFalse(jump.has_css_class('has-new'))
+        v.unseen_output = True
+        live_view.LiveView.update_jump(v)
+        self.assertEqual(jump.get_label(),'↓ New output')
+        self.assertTrue(jump.has_css_class('has-new'))
+        live_view.LiveView.jump_to_bottom(v)
+        self.assertTrue(v.follow)
+        self.assertFalse(v.unseen_output)
+        self.assertFalse(jump.get_visible())
+        v.to_bottom.assert_called_once()
+        v.focus_input.assert_called_once()
+
+    def test_session_cleanup_removes_timers_and_status_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp)/'status'
+            status.write_text('working\n')
+            s = NS(settle=11,voice_check=22,glide=Mock(),status=status)
+            with patch.object(GLib,'source_remove') as remove:
+                Session.cleanup(s)
+            self.assertEqual([c.args[0] for c in remove.call_args_list],[11,22])
+            self.assertIsNone(s.settle)
+            self.assertIsNone(s.voice_check)
+            s.glide.cancel.assert_called_once()
+            self.assertFalse(status.exists())
+
+    def test_slide_finish_safe_after_child_disposed(self):
+        from relay.ui import fx
+        s = NS(tick=None,guard=None,child=None,goal=0.0,queue_resize=Mock())
+        fx.Slide.finish(s)
+        s.queue_resize.assert_called_once()
+
+    def test_terminate_closes_all_sessions_without_activating_remaining_tabs(self):
+        def fake_session():
+            settings = Mock()
+            return NS(term=NS(get_settings=lambda: settings),dpi_handler=1,view=object(),
+                      cleanup=Mock(),stop=Mock(),resume_call=Mock())
+        s1,s2 = fake_session(),fake_session()
+        app = NS(projects={Path('/tmp/p'):'win'},refresh=Mock())
+        w = NS(sessions=[s1,s2],active=s1,path=Path('/tmp/p'),app=app,stack=Mock(),
+               tint=object(),get_display=lambda:None,dismiss_layers=Mock(),destroy=Mock())
+        with patch.object(Gtk.StyleContext,'remove_provider_for_display'):
+            Project.terminate(w)
+        self.assertEqual(w.sessions,[])
+        self.assertIsNone(w.active)
+        self.assertNotIn(Path('/tmp/p'),app.projects)
+        s1.cleanup.assert_called_once()
+        s2.cleanup.assert_called_once()
+        s2.resume_call.assert_not_called()
+        w.destroy.assert_called_once()
+        app.refresh.assert_called_once()
+
+    def test_live_key_identifies_node_wrapped_agent(self):
+        from relay.data import chats
+        uid = '12345678-1234-5678-1234-567812345678'
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)/'42'
+            proc.mkdir()
+            (proc/'stat').write_text('42 (node) S 1 42 42 0 42 0')
+            (proc/'comm').write_text('node\n')
+            (proc/'cmdline').write_bytes(f'node\x00/usr/bin/claude\x00--resume\x00{uid}\x00'.encode())
+            real_path = Path
+            def fake_path(arg,*rest):
+                if isinstance(arg,str) and arg.startswith('/proc/42'):
+                    return real_path(str(proc)+arg[len('/proc/42'):],*rest)
+                return real_path(arg,*rest)
+            with patch.object(chats,'Path',side_effect=fake_path):
+                self.assertEqual(chats.live_key(42),('claude',uid))
+
+    def test_select_index_jumps_directly_and_uses_9_for_last(self):
+        sessions = [NS(id=i) for i in range(11)]
+        picked = []
+        w = NS(sessions=sessions,select=picked.append)
+        Project.select_index(w,1)
+        Project.select_index(w,8)
+        Project.select_index(w,9)
+        self.assertEqual([s.id for s in picked],[0,7,10])
+        # Out-of-range tab numbers (e.g., Ctrl+5 with 3 tabs) do nothing; Ctrl+9 still picks last.
+        short = [NS(id=i) for i in range(3)]
+        picked.clear()
+        w2 = NS(sessions=short,select=picked.append)
+        Project.select_index(w2,5)
+        Project.select_index(w2,9)
+        self.assertEqual([s.id for s in picked],[2])

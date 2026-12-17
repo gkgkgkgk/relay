@@ -10,6 +10,8 @@ assert _Path(relay.__file__).resolve().is_relative_to(_source.resolve()), 'Unexp
 import tempfile
 test_state = tempfile.TemporaryDirectory()
 os.environ['XDG_STATE_HOME'] = test_state.name
+# Relay's own settings stay in the test folder too.
+os.environ['XDG_CONFIG_HOME'] = str(_Path(test_state.name)/'config')
 # Nothing in this test may open the real microphone: the call orb's level meter
 # and dictation both read this stand-in tone unless a step patches in its own.
 _tone = _Path(test_state.name)/'tone-recorder'
@@ -25,6 +27,16 @@ assert infer('Esc to interrupt')=='working'
 app = Relay()
 app.set_application_id('dev.relay.Smoke.p'+str(os.getpid()))
 passed = False
+
+
+def agent_args(path):
+    """A stand-in agent's arguments, without the Relay connection Relay's shims add."""
+    args = path.read_text().splitlines()
+    if '--mcp-config' in args:
+        i = args.index('--mcp-config')
+        assert Path(args[i+1]).is_file(), 'the shim names a written MCP config'
+        del args[i:i+2]
+    return args
 
 def check_glyphs(w):
     # A text-buffer assertion can't detect a lost top stroke. Paint the same
@@ -236,8 +248,30 @@ def steps():
             assert len(list(summary))==3 and summary.get_homogeneous()
             assert summary.get_orientation()==Gtk.Orientation.HORIZONTAL
         d.close()
+    if w.composer:
+        buf = w.composer.editor.get_buffer()
+        saved = buf.get_text(*buf.get_bounds(),True)
+        w.composer.editor.grab_focus()
+        yield 40
+        buf.set_text('fix the sidebar now')
+        buf.place_cursor(buf.get_end_iter())
+        alt = Gdk.ModifierType.ALT_MASK
+        assert w.key(None,Gdk.KEY_Left,0,alt) and buf.get_iter_at_mark(buf.get_insert()).get_offset()==16
+        assert w.key(None,Gdk.KEY_Left,0,alt|Gdk.ModifierType.SHIFT_MASK) and buf.get_has_selection()
+        assert w.key(None,Gdk.KEY_BackSpace,0,alt) and buf.get_text(*buf.get_bounds(),True)=='fix the now'
+        assert w.key(None,Gdk.KEY_Left,0,alt) and w.key(None,Gdk.KEY_BackSpace,0,alt)
+        assert buf.get_text(*buf.get_bounds(),True)=='the now', buf.get_text(*buf.get_bounds(),True)
+        buf.set_text(saved)
+    w.settings('agents')
+    yield 80
+    stack = w.panel_window.get_child().get_last_child()
+    assert stack.get_visible_child_name()=='agents' and not w.panel_window.get_resizable()
+    rows = stack.get_child_by_name('agents').get_first_child().get_next_sibling().get_next_sibling()
+    assert len(list(rows))==3, 'one row per harness'
+    w.panel_window.close()
     w.help()
     yield 80
+    assert w.panel_window.get_child().get_last_child().get_visible_child_name()=='shortcuts'
     old = w.panel_window
     assert w.panel_shortcut(Gdk.KEY_a,ctrl|Gdk.ModifierType.SHIFT_MASK)
     assert not old.get_visible() and w.switch_results is not None
@@ -958,7 +992,7 @@ sleep 10
             assert row.chat==items[1]
             row.get_child().get_last_child().emit('clicked')
             yield 550
-            args = (Path(tmp)/'args').read_text().splitlines()
+            args = agent_args(Path(tmp)/'args')
             assert args[:2]==['--resume',items[1].id] and 'Relay handoff' in args[-1]
             assert w.active.chat==items[1]
             w.remove(w.active)
@@ -979,7 +1013,7 @@ sleep 10
             assert 'Recovery fixture' in row.chat.path.read_text()
             row.get_child().get_last_child().get_prev_sibling().emit('clicked')
             yield 450
-            args = (Path(tmp)/'args').read_text().splitlines()
+            args = agent_args(Path(tmp)/'args')
             assert args[0]=='--append-system-prompt' and str(row.chat.path) in args[-1]
             assert w.active.chat is None
             w.remove(w.active)

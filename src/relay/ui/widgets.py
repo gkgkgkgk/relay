@@ -11,7 +11,8 @@ def box(vertical=False, **kwargs):
     return Gtk.Box(orientation=V if vertical else Gtk.Orientation.HORIZONTAL, **kwargs)
 
 def label(title, style='', **kwargs):
-    widget = Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END, **kwargs)
+    kwargs.setdefault('ellipsize', Pango.EllipsizeMode.END)
+    widget = Gtk.Label(label=title, xalign=0, **kwargs)
     if style:
         widget.add_css_class(style)
     return widget

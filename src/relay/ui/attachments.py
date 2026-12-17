@@ -109,6 +109,19 @@ class Attachments(Gtk.Box):
         # Don't let continuous frame callbacks starve a completed attachment.
         job.add_done_callback(lambda task:GLib.idle_add(ready,task,priority=GLib.PRIORITY_DEFAULT))
 
+    def restore(self,ref,path):
+        if ref in self.files or len(self.files)>=_COUNT:
+            return False
+        path = Path(path)
+        try:
+            if not path.is_file():
+                return False
+        except OSError:
+            return False
+        self.files[ref] = path
+        self._preview(ref,path)
+        return True
+
     def _add(self,path):
         ref = json.dumps(str(path),ensure_ascii=False)
         if ref in self.files:

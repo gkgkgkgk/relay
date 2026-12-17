@@ -5,12 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 import math
 import re
 import time
+from pathlib import Path
 from urllib.parse import urlparse,unquote
 import gi
 gi.require_version('Gtk','4.0')
 gi.require_version('Vte','3.91')
 from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf, Vte
 from relay import ICONS
+from relay.prefs import FAMILIES
 from relay.data.usage import agy_quota
 from relay.agents import actions, antigravity, approvals
 from relay.agents.activity import VOICE_KEYS, interrupt_footer
@@ -35,6 +37,35 @@ class PromptEditor(Gtk.TextView):
         if height>0 and adj.get_page_size()!=height:
             offset = min(adj.get_value(),max(0,adj.get_upper()-height))
             adj.configure(offset,0,adj.get_upper(),adj.get_step_increment(),height*.9,height)
+
+
+_ALT_MOVES = {Gdk.KEY_Left:(Gtk.MovementStep.WORDS,-1),Gdk.KEY_Right:(Gtk.MovementStep.WORDS,1),
+              Gdk.KEY_Up:(Gtk.MovementStep.PARAGRAPH_ENDS,-1),Gdk.KEY_Down:(Gtk.MovementStep.PARAGRAPH_ENDS,1)}
+_ALT_MOVES |= {Gdk.KEY_KP_Left:_ALT_MOVES[Gdk.KEY_Left],Gdk.KEY_KP_Right:_ALT_MOVES[Gdk.KEY_Right],
+               Gdk.KEY_KP_Up:_ALT_MOVES[Gdk.KEY_Up],Gdk.KEY_KP_Down:_ALT_MOVES[Gdk.KEY_Down]}
+
+
+def alt_edit(text,key,mods):
+    """Word-sized editing with Alt: Alt arrows move by word (Up and Down to
+    the start or end of the paragraph), Shift adds selection, and Alt
+    Backspace or Delete removes a word. True if the key was used."""
+    if not mods & Gdk.ModifierType.ALT_MASK or mods & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.SUPER_MASK):
+        return False
+    shift = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+    if key in _ALT_MOVES:
+        step,count = _ALT_MOVES[key]
+        text.emit('move-cursor',step,count,shift)
+        return True
+    if key in (Gdk.KEY_BackSpace,Gdk.KEY_Delete,Gdk.KEY_KP_Delete) and not shift:
+        if not text.get_editable():
+            return True
+        buf = text.get_buffer()
+        if buf.get_has_selection():
+            buf.delete_selection(True,True)
+        else:
+            text.emit('delete-from-cursor',Gtk.DeleteType.WORD_ENDS,-1 if key==Gdk.KEY_BackSpace else 1)
+        return True
+    return False
 
 
 _OPTION_ROW = re.compile(r'^\s*(?:[❯›>]\s*)?\d+[.)]\s')
@@ -125,38 +156,62 @@ class LiveView(Gtk.Box):
         end.add_css_class('stop-btn')
         end.connect('clicked',lambda *_: window.voice_action('end'))
         self.call_bar.append(end)
-        def control(text,fn):
-            b = Gtk.Button(label=text,focus_on_click=False)
-            b.set_tooltip_text('Zoom in' if text=='+' else 'Zoom out')
-            fx.icon_control(b,compact=True)
-            b.connect('clicked',lambda *_:fn())
-            return b
-        menu = Gtk.MenuButton(label='Aa',tooltip_text='Text and animation',has_frame=False)
-        pop = Gtk.Popover()
-        settings = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10)
-        settings.add_css_class('appearance')
-        pop.set_child(settings)
-        menu.set_popover(pop)
-        header.append(menu)
-        self.appearance = menu
-        size_controls = Gtk.Box(spacing=8)
-        size_controls.append(control('−',lambda:self.zoom('minus')))
-        self.size_label = Gtk.Label(label=f'{session.read_size} px',hexpand=True)
-        size_controls.append(self.size_label)
-        size_controls.append(control('+',lambda:self.zoom('plus')))
-        settings.append(size_controls)
-        family = Gtk.DropDown.new_from_strings(['System sans','Monospace','Serif'])
-        family.set_selected(session.read_family)
-        def set_family(widget,*_):
-            session.read_family = widget.get_selected()
-            self.apply_font()
-        family.connect('notify::selected',set_family)
-        settings.append(family)
-        motion = Gtk.CheckButton(label='Animate responses',active=session.animate)
-        motion.connect('toggled',lambda b:setattr(session,'animate',b.get_active()))
-        settings.append(motion)
-        settings.append(control('Actions   Ctrl ↵',self.actions))
-        settings.append(control('Read   Ctrl Shift M',self.read))
+        # What this tab's agent asked Relay through its connection.
+        self.relay_button = Gtk.MenuButton(has_frame=False,visible=False,
+                                           tooltip_text='What this agent asked Relay')
+        self.relay_button.add_css_class('relay-calls')
+        chip = Gtk.Box(spacing=6)
+        mark = Gtk.Image.new_from_file(str(ICONS/'relay-mark.svg'))
+        mark.set_pixel_size(12)
+        chip.append(mark)
+        self.relay_count = Gtk.Label()
+        chip.append(self.relay_count)
+        # Terminals this agent may use: a terminal glyph and how many.
+        self.relay_terms = Gtk.Box(spacing=3,visible=False)
+        self.relay_terms.append(Gtk.Image(file=str(ICONS/'terminal.svg'),pixel_size=11))
+        self.relay_terms_count = Gtk.Label()
+        self.relay_terms.append(self.relay_terms_count)
+        chip.append(self.relay_terms)
+        # What the agent showed: a display glyph and how many, brighter while unseen.
+        self.relay_shows = Gtk.Box(spacing=3,visible=False)
+        self.relay_shows.append(Gtk.Image(file=str(ICONS/'display.svg'),pixel_size=11))
+        self.relay_shows_count = Gtk.Label()
+        self.relay_shows.append(self.relay_shows_count)
+        chip.append(self.relay_shows)
+        self.relay_button.set_child(chip)
+        relay_pop = Gtk.Popover()
+        self.relay_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+        self.relay_list.add_css_class('relay-log')
+        relay_pop.set_child(Gtk.ScrolledWindow(child=self.relay_list,propagate_natural_height=True,
+            propagate_natural_width=True,max_content_height=420,min_content_width=420,
+            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.relay_button.set_popover(relay_pop)
+        self.relay_shown = None
+        self.relay_fresh = None
+        header.append(self.relay_button)
+        self.find_bar = Gtk.Box(spacing=6,visible=False)
+        self.find_bar.add_css_class('find-bar')
+        self.find_entry = Gtk.Entry(placeholder_text='Find in transcript',hexpand=True)
+        self.find_entry.connect('changed',lambda *_: self.update_find(scroll=True))
+        self.find_bar.append(self.find_entry)
+        self.find_count = Gtk.Label(xalign=1)
+        self.find_count.add_css_class('find-count')
+        self.find_bar.append(self.find_count)
+        self.find_prev = fx.icon_control(Gtk.Button(icon_name='go-up-symbolic',focus_on_click=False,
+                                                    tooltip_text='Previous match  Shift Enter'),compact=True)
+        self.find_prev.connect('clicked',lambda *_: self.step_find(-1))
+        self.find_bar.append(self.find_prev)
+        self.find_next = fx.icon_control(Gtk.Button(icon_name='go-down-symbolic',focus_on_click=False,
+                                                    tooltip_text='Next match  Enter'),compact=True)
+        self.find_next.connect('clicked',lambda *_: self.step_find(1))
+        self.find_bar.append(self.find_next)
+        find_close = fx.icon_control(Gtk.Button(icon_name='window-close-symbolic',focus_on_click=False,
+                                                tooltip_text='Close search  Esc'),compact=True)
+        find_close.connect('clicked',lambda *_: self.close_find())
+        self.find_bar.append(find_close)
+        pane.append(self.find_bar)
+        self.find_matches = []
+        self.find_idx = -1
         self.output = Gtk.TextView(editable=False,cursor_visible=False,wrap_mode=Gtk.WrapMode.WORD_CHAR,
                                    pixels_above_lines=4,pixels_below_lines=3,pixels_inside_wrap=4,
                                    left_margin=6,right_margin=10,top_margin=10,bottom_margin=10)
@@ -193,10 +248,21 @@ class LiveView(Gtk.Box):
         self.pressed_link = self.hover_link = None
         self.buf.create_tag('muted',foreground='#adadad')
         self.meta_tag = self.buf.create_tag('meta',foreground='#a1a4aa',pixels_above_lines=5,pixels_below_lines=5)
+        self.find_tag = self.buf.create_tag('find_match',background='#4d4329',foreground='#fff3cf')
+        self.find_current_tag = self.buf.create_tag('find_current',background='#8f6b29',foreground='#ffffff')
         self.scroll = Gtk.ScrolledWindow(child=self.output,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
-        pane.append(self.scroll)
+        self.scroll_overlay = Gtk.Overlay(child=self.scroll,vexpand=True)
+        self.jump_btn = Gtk.Button(label='↓ Jump to bottom',focus_on_click=False,visible=False,
+                                   halign=Gtk.Align.END,valign=Gtk.Align.END,
+                                   tooltip_text='Return to live output')
+        self.jump_btn.add_css_class('flat')
+        self.jump_btn.add_css_class('jump-bottom')
+        self.jump_btn.connect('clicked',lambda *_: self.jump_to_bottom())
+        self.scroll_overlay.add_overlay(self.jump_btn)
+        pane.append(self.scroll_overlay)
         self.history = session.scrollback
         self.follow = self.history.position is None
+        self.unseen_output = False
         self.scroll_revision = 0
         self.wheel_tick = None
         self._updating = False
@@ -364,6 +430,7 @@ class LiveView(Gtk.Box):
         self.fade = None
         self.fresh = self.buf.create_tag('fresh',foreground='#ababab')
         self.render_queue()
+        self.render_relay()
 
     def start(self):
         self.running = True
@@ -402,6 +469,10 @@ class LiveView(Gtk.Box):
                 fx.icon_control(resume,compact=True)
                 resume.connect('clicked',lambda *_: self.window.resume_queue(self.session))
                 row.append(resume)
+            edit = Gtk.Button(icon_name='document-edit-symbolic',focus_on_click=False,tooltip_text='Move back to draft to edit')
+            fx.icon_control(edit,compact=True)
+            edit.connect('clicked',lambda *_,qid=item['id']: self.window.edit_queued(self.session,qid))
+            row.append(edit)
             cancel = Gtk.Button(icon_name='window-close-symbolic',focus_on_click=False,tooltip_text='Cancel queued message')
             fx.icon_control(cancel,compact=True)
             cancel.add_css_class('queue-cancel')
@@ -473,6 +544,8 @@ class LiveView(Gtk.Box):
         was_following = self.follow
         if mode and self.voice.recording:
             self.voice.stop()
+        if self.session.direct=='input' and mode is None:
+            self.window.input_done(self.session)
         self.session.direct = mode
         self.bottom.set_visible(not mode)
         if mode=='screen':
@@ -612,7 +685,7 @@ class LiveView(Gtk.Box):
         self.screen_hint.set_text(hint)
         self.screen_hint.set_visible(bool(hint))
         # A full page takes the transcript's place; an inline picker sits below it.
-        self.scroll.set_visible(not full)
+        self.scroll_overlay.set_visible(not full)
         self.screen_card.set_vexpand(full)
         self.screen_scroll.set_vexpand(full)
         self.screen_scroll.set_max_content_height(-1 if full else 380)
@@ -634,7 +707,7 @@ class LiveView(Gtk.Box):
     def hide_screen(self):
         if self.screen_card.get_visible():
             self.screen_card.set_visible(False)
-            self.scroll.set_visible(True)
+            self.scroll_overlay.set_visible(True)
             self.screen_key = None
 
     def stop(self):
@@ -747,6 +820,101 @@ class LiveView(Gtk.Box):
         self.call_bar.set_tooltip_text(hint)
         self.call_bar.set_sensitive(not self.session.direct and not call.pending and
                                     not self.sending and self.session.state!='approval')
+
+    def render_relay(self,force=False):
+        """The connection chip: the terminals this agent may use, how many
+        calls, and each call with Relay's answer."""
+        from relay.ui import links as link_ui
+        calls = self.session.relay_calls
+        conn = self.window.app.connection
+        linked = [l for l in conn.links_of(self.session) if l.agent is self.session] if conn else []
+        displays = self.session.displays
+        unseen = sum(not d['seen'] for d in displays)
+        self.relay_button.set_visible(bool(calls or linked or displays))
+        shown = (len(calls),tuple((l.term.tab_id,l.level,l.term.title) for l in linked),
+                 len(displays),unseen)
+        if not (calls or linked or displays) or shown==self.relay_shown and not force:
+            return
+        fresh = self.relay_shown is not None and len(calls)>self.relay_shown[0]
+        self.relay_shown = shown
+        on = [l for l in linked if l.level!='off']
+        self.relay_count.set_text(f'Relay · {len(calls)}' if calls else 'Relay')
+        self.relay_terms.set_visible(bool(on))
+        self.relay_terms_count.set_text(str(len(on)))
+        self.relay_shows.set_visible(bool(displays))
+        self.relay_shows_count.set_text(str(unseen or len(displays)))
+        if unseen:
+            self.relay_shows.add_css_class('unseen')
+        else:
+            self.relay_shows.remove_css_class('unseen')
+        tip = f'{self.brand.name} asked Relay {len(calls)} time{"s" if len(calls)!=1 else ""}.'
+        if on:
+            tip += f' It can use {len(on)} terminal{"s" if len(on)!=1 else ""}.'
+        if unseen:
+            tip += f' {unseen} thing{"s" if unseen!=1 else ""} to show you.'
+        self.relay_button.set_tooltip_text(tip+' Click for details.')
+        while child := self.relay_list.get_first_child():
+            self.relay_list.remove(child)
+        if displays:
+            heading = Gtk.Label(label='Shown to you',xalign=0)
+            heading.add_css_class('relay-log-title')
+            self.relay_list.append(heading)
+            pop = self.relay_button.get_popover()
+            for item in reversed(displays[-12:]):
+                row = Gtk.Button(has_frame=False)
+                row.add_css_class('display-row')
+                if not item['seen']:
+                    row.add_css_class('unseen')
+                line = Gtk.Box(spacing=8)
+                line.append(Gtk.Image(file=str(ICONS/'display.svg'),pixel_size=13))
+                name = Gtk.Label(label=item['title'],xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END,
+                                 max_width_chars=40)
+                line.append(name)
+                when = time.strftime('%H:%M',time.localtime(item['at']))
+                kind = item['kind'] if item['kind']!='path' else Path(item['path']).suffix.lstrip('.') or 'file'
+                meta = Gtk.Label(label=f'{kind} · {when}')
+                meta.add_css_class('dim-meta')
+                line.append(meta)
+                row.set_child(line)
+                def open_it(_b,item=item):
+                    pop.popdown()
+                    self.window.open_display(self.session,item)
+                row.connect('clicked',open_it)
+                self.relay_list.append(row)
+        if linked:
+            heading = Gtk.Label(label=f'Terminals {self.brand.name} can use',xalign=0)
+            heading.add_css_class('relay-log-title')
+            self.relay_list.append(heading)
+            for l in linked:
+                self.relay_list.append(link_ui.link_row(conn,l,self.session,self.relay_button.get_popover()))
+        heading = Gtk.Label(label=f'What {self.brand.name} asked Relay',xalign=0,visible=bool(calls))
+        heading.add_css_class('relay-log-title')
+        self.relay_list.append(heading)
+        for call in reversed(calls[-40:]):
+            when = time.strftime('%H:%M:%S',time.localtime(call.at))
+            notes = [] if call.ok else ['failed']
+            if not call.sure:
+                notes.append('tab matched by folder')
+            title = f'{when}   {call.summary}' + (f'   · {" · ".join(notes)}' if notes else '')
+            row = Gtk.Expander(label=title)
+            row.add_css_class('relay-call')
+            if not call.ok:
+                row.add_css_class('failed')
+            answer = Gtk.Label(label=call.result[:4000],xalign=0,wrap=True,selectable=True,
+                               wrap_mode=Pango.WrapMode.WORD_CHAR,max_width_chars=70)
+            answer.add_css_class('relay-answer')
+            row.set_child(answer)
+            self.relay_list.append(row)
+        if fresh:
+            # A brief glow says a call just happened, without taking focus.
+            self.relay_button.add_css_class('fresh')
+            if self.relay_fresh:
+                GLib.source_remove(self.relay_fresh)
+            def settle():
+                self.relay_fresh = None
+                self.relay_button.remove_css_class('fresh')
+                return False
+            self.relay_fresh = GLib.timeout_add(1600,settle)
 
     def sync_mic_meter(self,listening,*_):
         """Run the orb's level meter only while the call listens in this focused tab."""
@@ -882,6 +1050,7 @@ class LiveView(Gtk.Box):
         if self.dragging_scrollbar or GLib.get_monotonic_time()<self.scroll_input_until:
             self.scroll_revision += 1
             self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
+            self.update_jump()
         elif self.follow and adj.get_value()+adj.get_page_size()<adj.get_upper()-1:
             self.bounds_changed(adj)
 
@@ -926,6 +1095,7 @@ class LiveView(Gtk.Box):
             if phase<1:
                 return True
             self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
+            self.update_jump()
         self.wheel_tick = None
         return False
 
@@ -955,6 +1125,7 @@ class LiveView(Gtk.Box):
         else:
             self.follow = self.wheel_target>=limit-2
             adj.set_value(self.wheel_target)
+            self.update_jump()
         return True
 
     def page(self,down):
@@ -967,6 +1138,7 @@ class LiveView(Gtk.Box):
         adj.set_value(target)
         if down and target + adj.get_page_size() >= adj.get_upper() - 24:
             self.follow = True
+        self.update_jump()
 
     def changed(self,*_):
         if self.running and self.tick is None:
@@ -1213,7 +1385,12 @@ class LiveView(Gtk.Box):
                     self.format_line(line,code,fence)
         finally:
             self._updating = False
+        had_last = bool(self.last)
         self.last = text
+        if self.find_bar.get_visible() and self.find_entry.get_text():
+            self.update_find(scroll=False)
+        if not follow and had_last:
+            self.unseen_output = True
         if append and self.session.animate and self.buf.get_char_count()>old_size and self.get_settings().get_property('gtk-enable-animations'):
             self.buf.remove_tag(self.fresh,*self.buf.get_bounds())
             self.buf.apply_tag(self.fresh,self.buf.get_iter_at_offset(old_size),self.buf.get_end_iter())
@@ -1244,6 +1421,7 @@ class LiveView(Gtk.Box):
             finally:
                 self._programmatic_scroll = False
             GLib.idle_add(restore)
+        self.update_jump()
         return False
 
     def _classify_user_lines(self,lines,code=False):
@@ -1532,7 +1710,31 @@ class LiveView(Gtk.Box):
             self.output.scroll_to_mark(self.end_mark,0.0,True,0.0,1.0)
             self.pin_bottom()
             self.bounds_changed(self.scroll.get_vadjustment())
+            self.update_jump()
         return False
+
+    def update_jump(self):
+        adj = self.scroll.get_vadjustment()
+        scrollable = adj.get_upper()-adj.get_page_size()>24
+        away = not self.follow and scrollable and adj.get_value()+adj.get_page_size()<adj.get_upper()-24
+        if not away:
+            self.unseen_output = False
+        else:
+            label = '↓ New output' if self.unseen_output else '↓ Jump to bottom'
+            if self.jump_btn.get_label()!=label:
+                self.jump_btn.set_label(label)
+            if self.unseen_output:
+                self.jump_btn.add_css_class('has-new')
+            else:
+                self.jump_btn.remove_css_class('has-new')
+        self.jump_btn.set_visible(away)
+
+    def jump_to_bottom(self):
+        self.unseen_output = False
+        self.follow = True
+        self.to_bottom()
+        self.update_jump()
+        self.focus_input()
 
     def attach(self,widget,pix):
         if pix:
@@ -1544,18 +1746,17 @@ class LiveView(Gtk.Box):
             widget.set_size_request(32,32)
 
     def zoom(self,key):
-        delta = -1 if key=='minus' else 1
-        self.session.read_size = 15 if key=='0' else min(26,max(11,self.session.read_size+delta))
-        self.apply_font()
+        # Text size is Relay-wide: every open chat follows.
+        prefs = self.window.app.prefs
+        prefs.set('read_size',15 if key=='0' else prefs.read_size+(-1 if key=='minus' else 1))
 
     def apply_font(self):
-        family = ('sans-serif','monospace','serif')[self.session.read_family]
+        family = FAMILIES[self.session.read_family]
         size = self.session.read_size
         self.meta_tag.props.scale = max(10,round(size*.86))/size
         self.heading_tag.props.scale = round(size*1.07)/size
         self.code_tag.props.scale = round(size*.95)/size
         self.editor_scroll.set_min_content_height(max(44,size*2+18))
-        self.size_label.set_text(f'{self.session.read_size} px')
         self.font.load_from_string(f'textview {{font-family: {family}; font-size: {self.session.read_size}px;}}')
 
     def actions(self):
@@ -1572,3 +1773,78 @@ class LiveView(Gtk.Box):
 
     def read(self):
         self.window.read_response()
+
+    def find_focused(self):
+        if not self.find_bar.get_visible():
+            return False
+        focused = self.window.get_focus()
+        return focused is not None and (focused is self.find_entry or focused.is_ancestor(self.find_entry))
+
+    def open_find(self):
+        bounds = self.buf.get_selection_bounds()
+        if bounds:
+            selected = self.buf.get_text(*bounds,True)
+            if selected and '\n' not in selected and len(selected)<=120:
+                self.find_entry.set_text(selected)
+        self.find_bar.set_visible(True)
+        self.update_find(scroll=True)
+        self.find_entry.grab_focus()
+        self.find_entry.select_region(0,-1)
+
+    def close_find(self):
+        if not self.find_bar.get_visible():
+            return
+        self.find_bar.set_visible(False)
+        self.buf.remove_tag(self.find_tag,*self.buf.get_bounds())
+        self.buf.remove_tag(self.find_current_tag,*self.buf.get_bounds())
+        self.find_matches = []
+        self.find_idx = -1
+        self.find_count.set_text('')
+        self.focus_input()
+
+    def update_find(self,scroll=True):
+        self.buf.remove_tag(self.find_tag,*self.buf.get_bounds())
+        self.buf.remove_tag(self.find_current_tag,*self.buf.get_bounds())
+        query = self.find_entry.get_text()
+        if not query:
+            self.find_matches = []
+            self.find_idx = -1
+            self.find_count.set_text('')
+            self.find_prev.set_sensitive(False)
+            self.find_next.set_sensitive(False)
+            return
+        haystack = self.buf.get_slice(*self.buf.get_bounds(),True)
+        matches = [(m.start(),m.end()) for m in re.finditer(re.escape(query),haystack,re.IGNORECASE)]
+        self.find_matches = matches
+        for start,end in matches:
+            self.buf.apply_tag(self.find_tag,self.buf.get_iter_at_offset(start),self.buf.get_iter_at_offset(end))
+        has = bool(matches)
+        self.find_prev.set_sensitive(has)
+        self.find_next.set_sensitive(has)
+        if not has:
+            self.find_idx = -1
+            self.find_count.set_text('No matches')
+            return
+        if scroll or not 0<=self.find_idx<len(matches):
+            self.find_idx = 0
+        self._highlight_find(scroll)
+
+    def step_find(self,delta):
+        if not self.find_matches:
+            return
+        self.find_idx = (self.find_idx+delta)%len(self.find_matches)
+        self._highlight_find(scroll=True)
+
+    def _highlight_find(self,scroll):
+        self.buf.remove_tag(self.find_current_tag,*self.buf.get_bounds())
+        start,end = self.find_matches[self.find_idx]
+        s_iter = self.buf.get_iter_at_offset(start)
+        e_iter = self.buf.get_iter_at_offset(end)
+        self.buf.apply_tag(self.find_current_tag,s_iter,e_iter)
+        self.find_count.set_text(f'{self.find_idx+1} / {len(self.find_matches)}')
+        if scroll:
+            self.follow = False
+            self.stop_wheel()
+            self.scroll_revision += 1
+            self.output.scroll_to_iter(s_iter,0.2,False,0.0,0.5)
+            self.update_jump()

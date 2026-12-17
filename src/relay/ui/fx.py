@@ -256,6 +256,12 @@ class Slide(Gtk.Widget):
         return self.goal > .5
 
     def do_dispose(self):
+        if self.tick is not None:
+            self.remove_tick_callback(self.tick)
+            self.tick = None
+        if self.guard:
+            GLib.source_remove(self.guard)
+            self.guard = None
         if self.child is not None:
             self.child.unparent()
             self.child = None
@@ -349,8 +355,9 @@ class Slide(Gtk.Widget):
         if self.guard:
             GLib.source_remove(self.guard)
             self.guard = None
-        self.child.set_opacity(1)
-        self.child.set_child_visible(self.goal > 0)
+        if self.child is not None:
+            self.child.set_opacity(1)
+            self.child.set_child_visible(self.goal > 0)
         self.queue_resize()
 
 

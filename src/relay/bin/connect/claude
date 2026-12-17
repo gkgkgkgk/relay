@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Relay's terminals start Claude Code with Relay's connection as an MCP server,
+# for this launch only. Nothing is written to Claude Code's own settings.
+source "$(dirname "${BASH_SOURCE[0]}")/real-command"
+real=$(relay_real claude) || { echo 'claude: command not found' >&2; exit 127; }
+case "${1-}" in
+  # Subcommands and informational flags run unchanged.
+  accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|\
+  purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade|-v|--version|-h|--help)
+    exec "$real" "$@" ;;
+esac
+if [[ -z ${RELAY_MCP_CONFIG-} || ! -r $RELAY_MCP_CONFIG ]]; then
+  exec "$real" "$@"
+fi
+# Set up for every chat in Relay's settings: Claude Code already has it.
+if grep -qF "\"${RELAY_MCP_COMMAND-}\"" "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" 2>/dev/null; then
+  exec "$real" "$@"
+fi
+# --mcp-config takes several values, so it goes last, before any "--".
+args=("$@")
+for i in "${!args[@]}"; do
+  if [[ ${args[i]} == -- ]]; then
+    exec "$real" "${args[@]:0:i}" --mcp-config "$RELAY_MCP_CONFIG" "${args[@]:i}"
+  fi
+done
+exec "$real" "$@" --mcp-config "$RELAY_MCP_CONFIG"

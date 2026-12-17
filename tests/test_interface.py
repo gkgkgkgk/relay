@@ -164,6 +164,24 @@ class InlineCodeAndColors(unittest.TestCase):
         self.assertIn('<a href="https://example.org/?a=1&amp;b=2">Guide</a>',markup)
         self.assertNotIn('href=',render(markdown('[Bad](javascript:example)')))
 
+    def test_table_preview_handles_header_only_and_formatted_cells(self):
+        from relay.ui.preview import markdown,render,content
+        import tempfile
+        from pathlib import Path
+        # Header-only table does not crash.
+        header_only = render(markdown('| Name | Value |\n| --- | --- |\n'))
+        self.assertIn('<b>Name  │  Value</b>',header_only)
+        # Formatted cells align by visible width, not markup length.
+        formatted = render(markdown('| Col | Val |\n| --- | --- |\n| **A** | 1 |\n| Long | 2 |\n'))
+        lines = formatted.removeprefix('<tt>').removesuffix('</tt>\n').splitlines()
+        self.assertEqual(lines[1].index('│'),lines[2].index('│')+len('<b></b>'))
+        # Non-UTF-8 text files preview cleanly with replacement characters instead of raising.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)/'latin1.txt'
+            p.write_bytes(b'caf\xe9\n')
+            widget = content(p)
+            self.assertIn('caf',widget.get_text())
+
 class StreamingLayout(unittest.TestCase):
     def test_explicit_break_survives_screen_parsing(self):
         from relay.agents.parsing import reflow_prose
@@ -179,3 +197,13 @@ class StreamingLayout(unittest.TestCase):
         from relay.agents.parsing import finished_turn
         self.assertFalse(finished_turn('✻ Brewed for 1s\n❯ Next task\n❯ '))
         self.assertTrue(finished_turn('❯ Next task\n✻ Brewed for 1s\n❯ '))
+
+    def test_runs_markup_preserves_interior_spaces_matching_trailing_run(self):
+        from relay.agents.parsing import runs_markup
+        runs = [('Model','weight="bold"'),('  ',''),('Claude','foreground="#f0a77c"'),('  ','')]
+        self.assertEqual(
+            runs_markup(runs),
+            '<span weight="bold">Model</span>  <span foreground="#f0a77c">Claude</span>',
+        )
+        # Skipping into the final run still trims its trailing whitespace.
+        self.assertEqual(runs_markup([('    tail   ','')],skip=4),'tail')

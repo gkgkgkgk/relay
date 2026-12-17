@@ -390,13 +390,14 @@ def screen_runs(html):
 def runs_markup(runs,skip=0):
     """Pango markup for one row of runs, without its first skip characters."""
     out = []
-    for text,attrs in runs:
+    last = len(runs)-1
+    for i,(text,attrs) in enumerate(runs):
         if skip:
             cut = min(skip,len(text))
             text,skip = text[cut:],skip-cut
         if not text:
             continue
-        text = GLib.markup_escape_text(text.rstrip() if (text,attrs)==runs[-1] else text)
+        text = GLib.markup_escape_text(text.rstrip() if i==last else text)
         out.append(f'<span {attrs}>{text}</span>' if attrs and text else text)
     return ''.join(out)
 
@@ -512,7 +513,9 @@ def echoed(screen,cursor,expected,allow_chip=True):
             return True
         if not cursor or not cursor[1].strip() or antigravity.needs_terminal(screen):
             return False
-        lines = [line.replace('\xa0',' ').rstrip() for line in screen.splitlines()]
+        # Count back from the last filled row: Antigravity keeps its input near
+        # the top of a tall terminal, with empty rows below it.
+        lines = [line.replace('\xa0',' ').rstrip() for line in screen.rstrip().splitlines()]
         tail = cursor[1].replace('\xa0',' ').strip()
         for last in range(len(lines)-1,max(-1,len(lines)-12),-1):
             if lines[last].strip()!=tail:

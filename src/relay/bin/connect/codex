@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Relay's terminals start Codex with Relay's connection as an MCP server, for
+# this launch only. Nothing is written to ~/.codex/config.toml.
+source "$(dirname "${BASH_SOURCE[0]}")/real-command"
+real=$(relay_real codex) || { echo 'codex: command not found' >&2; exit 127; }
+case "${1-}" in
+  login|logout|mcp|plugin|completion|update|doctor|sandbox|debug|features|help|app-server|\
+  exec-server|remote-control|migrate-rollouts|migrate-nfs-db|archive|unarchive|delete|queue|\
+  -V|--version|-h|--help)
+    exec "$real" "$@" ;;
+esac
+if [[ -z ${RELAY_MCP_COMMAND-} || ! -x $RELAY_MCP_COMMAND ]]; then
+  exec "$real" "$@"
+fi
+toml() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+config="${CODEX_HOME:-$HOME/.codex}/config.toml"
+# Tell Codex about Relay from its first turn, unless it already has its own
+# instructions: Relay's chat launcher and the user's config come first. A call
+# can wait two minutes on the user's answer, past Codex's usual tool timeout.
+extra=(-c 'mcp_servers.relay.tool_timeout_sec=180')
+if [[ -n ${RELAY_AGENT_NOTE-} && "$*" != *developer_instructions=* ]] &&
+   ! grep -qs '^[[:space:]]*developer_instructions' "$config"; then
+  extra=(-c "developer_instructions=$(toml "$RELAY_AGENT_NOTE")" "${extra[@]}")
+fi
+# Set up for every chat in Relay's settings: Codex already has the server.
+if grep -qF "\"$RELAY_MCP_COMMAND\"" "$config" 2>/dev/null; then
+  exec "$real" "${extra[@]}" "$@"
+fi
+exec "$real" "${extra[@]}" \
+  -c "mcp_servers.relay.command=$(toml "$RELAY_MCP_COMMAND")" \
+  -c 'mcp_servers.relay.args=["--harness","codex"]' \
+  -c "mcp_servers.relay.env={RELAY_SOCKET=$(toml "${RELAY_SOCKET-}"),RELAY_SESSION=$(toml "${RELAY_SESSION-}")}" \
+  "$@"

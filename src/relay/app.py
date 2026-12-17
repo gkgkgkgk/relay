@@ -11,12 +11,16 @@ import tempfile
 import threading
 import time
 import unicodedata
+import traceback
 import uuid
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, Gio, GLib, Pango, Vte
 from relay import ICONS, ROOT, VERSION
+from relay import connection as relay_connection
+from relay.connection import Connection
+from relay.prefs import Prefs
 from relay.agents import actions, approvals, parsing
 from relay.agents.activity import ATTENTION, VOICE_KEYS, foreground, infer, voice_controls
 from relay.data import archive, chats, usage
@@ -36,6 +40,7 @@ KEYS = {
     'j': ('Next request', 'jump'), 'p': ('Preview file', 'preview'),
     'r': ('Rename tab', 'rename'), 'c': ('Copy', 'copy'), 'v': ('Paste', 'paste'),
     'f': ('Find in terminal','find'), 'h': ('Keyboard shortcuts', 'help'),
+    'e': ('Settings','settings'),
 }
 
 
@@ -84,7 +89,7 @@ class Project(Gtk.ApplicationWindow):
         title.append(self.color_button)
         title.append(label(self.name, 'title', max_width_chars=35))
         header.set_title_widget(title)
-        header.pack_end(button('Keyboard shortcuts  Ctrl Shift H', self.help, 'keyboard'))
+        header.pack_end(button('Settings and shortcuts  Ctrl Shift E', self.settings, 'settings'))
         header.pack_end(button('Usage across harnesses  Ctrl Shift U', self.usage, 'usage'))
         self.alerts = fx.icon_control(button('Attention  Ctrl Shift A', self.attention))
         bell = Gtk.Overlay(child=Gtk.Image.new_from_file(str(ICONS/'bell.svg')))
@@ -186,15 +191,26 @@ class Project(Gtk.ApplicationWindow):
             {scope} .side, {scope} .strip {{border-color: alpha(mix({c},white,.5),.15);}}
             {scope} .edge {{background-image: linear-gradient(90deg, alpha({c},.94), alpha({c},.35) 23%, transparent 65%);}}
             {scope} button.plus:hover {{box-shadow: 0 0 14px alpha({c},.55), inset 0 0 0 1px alpha({c},.7); color: white;}}
-            {scope} .current, {scope} .tab.selected, {scope} list row:selected {{
+            {scope} list row:selected {{
                 background-color: alpha(mix({c},white,.32),.09); border-color: alpha({c},.18);
                 box-shadow: inset 3px 0 alpha({c},.96);
             }}
-            {scope} .tab.selected {{box-shadow: inset 0 -2px alpha({c},.96);}}
+            {scope} .side button:not(.current):hover, {scope} headerbar button:hover {{background-color: alpha({c},.12);}}
+            {scope} button.session.current {{
+                background-color: alpha(mix({c},white,.42),.22);
+                background-image: linear-gradient(90deg, alpha({c},.24), rgba(255,255,255,.07) 42%, rgba(255,255,255,.03));
+                border-color: alpha(mix({c},white,.45),.52);
+                box-shadow: inset 4px 0 alpha({c},1), inset 0 1px rgba(255,255,255,.14);
+            }}
+            {scope} .tab.selected button.flat {{
+                background-color: alpha(mix({c},white,.42),.22);
+                background-image: linear-gradient(180deg, rgba(255,255,255,.14), alpha({c},.14));
+                border-color: alpha(mix({c},white,.45),.52);
+                box-shadow: inset 0 -3px alpha({c},1), inset 0 1px rgba(255,255,255,.16);
+            }}
             {scope} .caption, {scope} .eyebrow, {scope} .mode-active {{
                 color: mix({c},white,.48);
             }}
-            {scope} .side button:hover, {scope} headerbar button:hover {{background-color: alpha({c},.12);}}
             {scope} button.project-color:hover, {scope} button.project-color:active {{background-color: transparent;}}
             {scope} .palette entry:focus-within {{outline-color: alpha({c},.68);}}
             {scope} .live .prompt {{caret-color: {c};}}
@@ -291,9 +307,23 @@ class Project(Gtk.ApplicationWindow):
                 delta = -1 if shift or k=='Page_Up' else 1
                 self.select(self.sessions[(self.sessions.index(self.active)+delta)%len(self.sessions)])
                 return True
+            if ctrl and not shift and not (mods & Gdk.ModifierType.ALT_MASK) and Gdk.KEY_1<=key<=Gdk.KEY_9:
+                self.select_index(key-Gdk.KEY_0)
+                return True
             if ctrl and k=='space':
                 self.switch()
                 return True
+            if self.composer.find_focused():
+                if key==Gdk.KEY_Escape:
+                    self.composer.close_find()
+                    return True
+                if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter) and not ctrl and not (mods & Gdk.ModifierType.ALT_MASK):
+                    self.composer.step_find(-1 if shift else 1)
+                    return True
+                if ctrl and shift and k and k.lower() in KEYS:
+                    getattr(self,KEYS[k.lower()][1])()
+                    return True
+                return False
             if ctrl and k in ('c','C') and not (mods & Gdk.ModifierType.ALT_MASK):
                 view = self.composer
                 # An explicit selection always wins, even with a CLI menu open.
@@ -366,6 +396,11 @@ class Project(Gtk.ApplicationWindow):
                 elif self.active.direct=='input' and key==Gdk.KEY_Escape and not ctrl:
                     self.leave_input()
                     return True
+                elif (self.active.direct=='input' and key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter)
+                      and not ctrl and not shift):
+                    # Sent from the CLI's own input. The key still goes to the
+                    # CLI below; input_done clears the draft once it's taken.
+                    self.active.input_sent_at = GLib.get_monotonic_time()
                 elif self.active.direct=='slash':
                     if not ctrl and not (mods & Gdk.ModifierType.ALT_MASK):
                         direct_map = {
@@ -406,6 +441,8 @@ class Project(Gtk.ApplicationWindow):
                     or hinted=='shift+tab' and provider in ('claude','agy')):
                 controller.forward(self.active.term)
                 return True
+            if self.composer.editor.has_focus() and live_view.alt_edit(self.composer.editor,key,mods):
+                return True
             if (not ctrl and not shift and not (mods & Gdk.ModifierType.ALT_MASK)
                     and key in (Gdk.KEY_Up,Gdk.KEY_Down) and self.composer.editor.has_focus()):
                 if self.navigate_history(key==Gdk.KEY_Up):
@@ -417,10 +454,12 @@ class Project(Gtk.ApplicationWindow):
             if not ctrl and k in ('Page_Up','Page_Down'):
                 self.composer.page(k=='Page_Down')
                 return True
-            if self.composer.appearance.get_active():
+            if self.composer.relay_button.get_active():
                 return False
             if key==Gdk.KEY_Escape:
-                if self.composer.voice.recording:
+                if self.composer.find_bar.get_visible():
+                    self.composer.close_find()
+                elif self.composer.voice.recording:
                     self.composer.voice.stop(cancel=True)
                 elif self.active.state=='working':
                     self.stop_live()
@@ -456,6 +495,17 @@ class Project(Gtk.ApplicationWindow):
             if ctrl and k=='space':
                 self.switch()
                 return True
+            if self.composer.find_focused():
+                if key==Gdk.KEY_Escape:
+                    self.composer.close_find()
+                    return True
+                if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter) and not ctrl and not (mods & Gdk.ModifierType.ALT_MASK):
+                    self.composer.step_find(-1 if shift else 1)
+                    return True
+                if ctrl and shift and k and k.lower() in KEYS:
+                    getattr(self,KEYS[k.lower()][1])()
+                    return True
+                return False
             return False
         if self.reader is not None:
             if ctrl and key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter) and self.response_text:
@@ -499,17 +549,32 @@ class Project(Gtk.ApplicationWindow):
         elif k in ('Tab','ISO_Left_Tab','Page_Up','Page_Down'):
             delta = -1 if shift or k=='Page_Up' else 1
             self.select(self.sessions[(self.sessions.index(self.active)+delta)%len(self.sessions)])
+        elif not shift and not (mods & Gdk.ModifierType.ALT_MASK) and Gdk.KEY_1<=key<=Gdk.KEY_9:
+            self.select_index(key-Gdk.KEY_0)
         elif k in ('plus','equal','minus','0'):
             self.active.zoom_terminal(k)
         else:
             return False
         return True
 
-    def new(self, argv=None, cwd=None, chat=None, title=""):
+    def new(self, argv=None, cwd=None, chat=None, title="", select=True):
         s = Session(self, argv, cwd, chat, title)
         self.sessions.append(s)
         self.stack.add_child(s.view)
-        self.select(s)
+        if select:
+            self.select(s)
+        else:
+            # Opened for the user to look at, without taking their keys.
+            s.unread = True
+            self.app.refresh()
+        return s
+
+    def select_index(self, num):
+        if not self.sessions or not 1<=num<=9:
+            return
+        idx = len(self.sessions)-1 if num==9 else num-1
+        if idx<len(self.sessions):
+            self.select(self.sessions[idx])
 
     def select(self, s):
         if s not in self.sessions:
@@ -550,16 +615,23 @@ class Project(Gtk.ApplicationWindow):
         i = self.sessions.index(s)
         self.sessions.remove(s)
         s.term.get_settings().disconnect(s.dpi_handler)
+        s.cleanup()
         s.stop()
         self.stack.remove(s.view)
+        if self.app.connection:
+            # Its links end with it, and the other ends stop showing them.
+            self.app.connection.prune()
         if not self.sessions:
             Gtk.StyleContext.remove_provider_for_display(self.get_display(),self.tint)
             del self.app.projects[self.path]
             self.destroy()
         elif self.active == s:
             self.active = self.sessions[min(i,len(self.sessions)-1)]
+            self.active.unread = False
             self.stack.set_visible_child(self.active.view)
             self.active.term.grab_focus()
+            if self.is_active():
+                self.active.resume_call()
         self.app.refresh()
 
     def load_titles(self):
@@ -835,13 +907,154 @@ class Project(Gtk.ApplicationWindow):
                 holder.add_css_class(target)
             holder.working_class = target
 
+    def relay_called(self,session):
+        """An agent in this window used Relay's connection: update its chip."""
+        if self.composer and self.composer.session is session:
+            self.composer.render_relay()
+        return False
+
+    def links_changed(self):
+        """A link between an agent and a terminal changed: show it at both ends."""
+        if self not in self.app.projects.values():
+            return False
+        for s in self.sessions:
+            s.render_links()
+        if self.composer:
+            self.composer.render_relay(force=True)
+        self.refresh()
+        return False
+
+    def link_used(self,link):
+        if link.term in self.sessions:
+            link.term.glow_links()
+        return False
+
+    def shown(self,session,item):
+        """An agent showed something. Open it if the user is looking at that
+        chat and not typing; otherwise it waits in the agent's Relay chip."""
+        item['seen'] = False
+        session.displays.append(item)
+        del session.displays[:-30]
+        here = self.active is session and self.get_visible()
+        composer = self.composer if self.composer and self.composer.session is session else None
+        # Without a chat view there's no chip to wait in, so a tab you're on shows it now.
+        looking = (here and self.can_ask() and not session.direct
+                   and (composer is None or not session.draft.get_char_count() and not composer.voice.state))
+        if looking:
+            self.open_display(session,item)
+        elif here:
+            who = session.brand.name if session.brand else 'The agent'
+            self.notice(f'{who} has something to show you · Relay chip')
+        else:
+            session.unread = True
+            self.app.refresh()
+        if not looking and self.composer and self.composer.session is session:
+            self.composer.render_relay(force=True)
+        return bool(looking)
+
+    def open_display(self,session,item):
+        item['seen'] = True
+        if self.active is not session:
+            self.select(session)
+        try:
+            child = self.display_view(item)
+        except (OSError,ValueError,GLib.Error,RecursionError,UnicodeError) as error:
+            child = label(str(error))
+        self.show_reader(item['title'],child)
+        if self.composer and self.composer.session is session:
+            self.composer.render_relay(force=True)
+
+    def display_view(self,item):
+        from relay.ui import preview
+        kind = item['kind']
+        if kind=='markdown':
+            # Agents often save charts and screenshots to the temporary folder.
+            return preview.document(item['text'],Path(item['folder']),(tempfile.gettempdir(),'/tmp',self.path),
+                                    image_height=520)
+        if kind=='diff':
+            return preview.diff_view(item['text'])
+        path = Path(item['path'])
+        suffix = path.suffix.lower()
+        if suffix in ('.html','.htm'):
+            # Pages belong in the browser, where they really run.
+            card = box(True,spacing=12,valign=Gtk.Align.START)
+            card.append(label('An HTML page. It opens in your browser, where it runs as it will for real.','small',
+                              wrap=True,ellipsize=Pango.EllipsizeMode.NONE))
+            card.append(label(str(path),'link-command',selectable=True,wrap=True,
+                              ellipsize=Pango.EllipsizeMode.NONE))
+            def open_page():
+                Gtk.FileLauncher(file=Gio.File.new_for_path(str(path))).launch(self,None,None)
+            go = button('Open in browser',open_page,style='suggested-action')
+            go.set_halign(Gtk.Align.START)
+            card.append(go)
+            return card
+        if suffix in preview.IMAGES or suffix in ('.md','.markdown','.diff','.patch'):
+            return preview.content(path)
+        return preview.code_view(path,*item.get('lines',(None,None)))
+
+    def can_ask(self):
+        """No panel, reader or list open: an agent's question won't replace yours."""
+        return not (self.panel_window or self.reader or self.action_list is not None
+                    or self.switch_results is not None)
+
+    def ask_link(self,agent,term,level,command,answer):
+        """Ask before an agent first views or uses a terminal. Deny has the
+        focus, so a stray Enter can't allow it. Returns a way to withdraw it."""
+        from relay.ui import links as link_ui
+        who = agent.brand.name if agent.brand else f'the agent in “{agent.title}”'
+        if term is None:
+            title,detail = f'Let {who} run this in a new terminal?','It can then read that terminal and type into it.'
+        elif level=='run':
+            title,detail = (f'Let {who} use “{term.title}”?',
+                            'It can read the terminal and type into it, including commands and Ctrl C.')
+        else:
+            title,detail = f'Let {who} view “{term.title}”?','It can read what the terminal shows, including its history.'
+        d,panel,_ = self.popup('Terminal access',460)
+        panel.add_css_class('link-ask')
+        head = box(spacing=10)
+        head.append(link_ui.mark(agent.brand,'x-large'))
+        def text(value,style,**kw):
+            return label(value,style,wrap=True,ellipsize=Pango.EllipsizeMode.NONE,max_width_chars=56,**kw)
+        head.append(text(title[0].upper()+title[1:],'setting-title',hexpand=True))
+        panel.append(head)
+        if command:
+            panel.append(text(command,'link-command',selectable=True))
+        panel.append(text(detail+(f' Asked from “{agent.title}”.' if agent.brand else '')+
+                          ' Change it or turn it off any time from the terminal\'s corner or the '
+                          'agent\'s Relay chip.','link-note'))
+        answered = [False]
+        def give(value):
+            answered[0] = True
+            d.close()
+            answer(value)
+        def hidden(*_):
+            if not answered[0]:
+                answered[0] = True
+                answer('later' if getattr(self,'dismissing',False) else None)
+        d.connect('hide',hidden)
+        actions = box(spacing=8,halign=Gtk.Align.END)
+        deny = button('Deny',lambda *_: give('off'))
+        actions.append(deny)
+        if term is not None and level=='run':
+            actions.append(button('View only',lambda *_: give('view')))
+        actions.append(button('Allow',lambda *_: give(level),style='suggested-action'))
+        panel.append(actions)
+        d.present()
+        d.set_focus(deny)
+        return lambda: d.close()
+
     def refresh(self):
         if self.update_results:
             self.update_results()
         tabs = []
+        total = len(self.sessions)
+        def slot(i,count):
+            return i+1 if i<8 else 9 if i==count-1 else None
         for s in self.sessions:
+            s.render_links()        # Cheap unless its links changed.
+        for i,s in enumerate(self.sessions):
             tab = self.cached(('tab',s),lambda s=s:self.tab(s))
-            tab.target.set_child(s.row())
+            tab.target.set_child(s.row(index=slot(i,total)))
             self.liquify(tab,s)
             if self.active == s:
                 tab.add_css_class('selected')
@@ -862,13 +1075,19 @@ class Project(Gtk.ApplicationWindow):
             row.append(label(str(len(w.sessions)) if w.get_visible() else 'hidden','small'))
             group.target.set_child(row)
             rows.append(group)
-            for s in w.sessions:
+            for i,s in enumerate(w.sessions):
                 wrap = self.cached(('row',s),lambda s=s:self.session_row(s))
                 b = wrap.target
-                b.set_child(s.row())
+                b.set_child(s.row(index=slot(i,len(w.sessions)) if w is self else None))
                 # Plain shells already show their title and state. A redundant
                 # hover tooltip can float over a preview opened by keyboard.
-                b.set_tooltip_text(f'{s.title} · {s.state}' if s.brand or s.alias else None)
+                shared = [l for l in s.shared_with() if l.level!='off']
+                tip = f'{s.title} · {s.state}' if s.brand or s.alias else None
+                if shared:
+                    tip = '\n'.join([tip or s.title]+[f'{l.agent.title} ({l.agent.brand.name if l.agent.brand else "agent"}) can '
+                                                      +('read and type here' if l.level=='run' else 'read this')
+                                                      for l in shared])
+                b.set_tooltip_text(tip)
                 self.liquify(wrap,s)
                 if s is self.active:
                     b.add_css_class('current')
@@ -1158,6 +1377,7 @@ class Project(Gtk.ApplicationWindow):
         threading.Thread(target=load,daemon=True).start()
 
     def chat_list(self,d,panel,keys,search,items,archived,notes,errors,provider=None,picker=None):
+        picker_provider = provider
         live = self.live_chats()
         mode = 0
         controls = box(spacing=5)
@@ -1249,7 +1469,7 @@ class Project(Gtk.ApplicationWindow):
             argv = chats.command(provider,target,note,self.path)
             title = target.title[:48] if target else ''
             d.close()
-            if picker and target and picker[0] in self.sessions:
+            if picker and target and target.provider==picker_provider and picker[0] in self.sessions:
                 self.replace_picker(*picker,argv,target,title)
                 return
             self.new(argv,chat=target,title=title)
@@ -1408,6 +1628,20 @@ class Project(Gtk.ApplicationWindow):
     def paste(self):
         self.active.term.paste_clipboard()
 
+    def terminate(self):
+        self.dismiss_layers()
+        for s in self.sessions.copy():
+            s.term.get_settings().disconnect(s.dpi_handler)
+            s.cleanup()
+            s.stop()
+            self.stack.remove(s.view)
+        self.sessions.clear()
+        self.active = None
+        Gtk.StyleContext.remove_provider_for_display(self.get_display(),self.tint)
+        self.app.projects.pop(self.path,None)
+        self.destroy()
+        self.app.refresh()
+
     def ask_close(self, *_):
         if self.dialog:
             self.dialog.present()
@@ -1419,8 +1653,7 @@ class Project(Gtk.ApplicationWindow):
                 self.hide()
                 self.app.refresh()
             elif choice == 2:
-                for s in self.sessions.copy():
-                    self.remove(s)
+                self.terminate()
         self.confirm(f'Close {self.name}?', 'Keep shells running and reopen with relay, or end all terminals in this project.', close, True)
         return True
 
@@ -1768,9 +2001,15 @@ class Project(Gtk.ApplicationWindow):
         # scroll position and CLI-owned interactive prompts stay intact.
         self.action_request = None
         if self.composer:
-            self.composer.appearance.popdown()
+            self.composer.relay_button.popdown()
+            self.composer.close_find()
         if self.panel_window:
-            self.panel_window.close()
+            # Set aside, not answered: an agent's question comes back later.
+            self.dismissing = True
+            try:
+                self.panel_window.close()
+            finally:
+                self.dismissing = False
         if self.reader:
             self.dismiss_reader()
         if self.action_list is not None:
@@ -2026,6 +2265,30 @@ class Project(Gtk.ApplicationWindow):
             self.composer.render_queue()
         self.notice('Queued message cancelled.')
 
+    def edit_queued(self,s,qid):
+        item = next((q for q in s.queue if q['id']==qid),None)
+        if not item:
+            return
+        s.queue.remove(item)
+        if not s.queue:
+            s.queue_paused = False
+        buf = s.draft
+        existing = buf.get_text(*buf.get_bounds(),True)
+        text = item['text']
+        if text:
+            buf.set_text(text+'\n'+existing if existing else text)
+            buf.place_cursor(buf.get_end_iter())
+        view = self.composer if self.composer and self.composer.session is s else None
+        for ref,path in item.get('files',{}).items():
+            if view:
+                view.attachments.restore(ref,path)
+            elif ref not in s.dropped and len(s.dropped)<10:
+                s.dropped[ref] = path
+        if view:
+            view.render_queue()
+            view.editor.grab_focus()
+        self.notice('Queued message moved to draft.')
+
     def resume_queue(self,s):
         s.queue_paused = False
         if self.composer and self.composer.session is s:
@@ -2045,6 +2308,21 @@ class Project(Gtk.ApplicationWindow):
             return
         item = s.queue[0]
         self._submit_payload(view,s,item['text'],item['payload'],item['refs'],from_queue=item)
+
+    def input_done(self,s):
+        """The CLI's input closed. If Enter sent it, the draft that went
+        into it has gone too: clear it, so the message isn't still typed in."""
+        at,s.input_sent_at = getattr(s,'input_sent_at',0),0
+        sent = s.inserted.strip()
+        if not at or GLib.get_monotonic_time()-at>8000000 or not sent:
+            return
+        s.inserted = ''
+        draft = s.draft.get_text(*s.draft.get_bounds(),True).strip()
+        if draft==sent:
+            s.draft.set_text('')
+            if self.composer and self.composer.session is s:
+                self.composer.attachments.clear()
+        self._record_sent(s,sent)
 
     def _record_sent(self,s,raw_text):
         clean_raw = raw_text.strip()
@@ -2097,32 +2375,54 @@ class Project(Gtk.ApplicationWindow):
                     and not approvals.parse(screen)
                     and not parsing.cli_owns_screen(screen,session.cursor_line(),session.brand))
         if working or starting or session.queue:
-            # Queue message while the agent is busy so the user can keep writing or cancel it.
-            refs = list(session.dropped)
-            # Dropped paths belong to the user. Clipboard files are owned by the
-            # runtime directory. Cancelling a message never unlinks either.
-            view.attachments.clear()
-            buf.set_text('')
-            first = next((l.strip() for l in raw_text.splitlines() if l.strip()),'')
-            if len(raw_text.splitlines())>1:
-                first += f' (+{len(raw_text.splitlines())-1} lines)'
-            if refs:
-                first = (first + ' ' if first else '') + f'[{len(refs)} image{"s" if len(refs)!=1 else ""}]'
-            session.queue.append({
-                'id': uuid.uuid4().hex,
-                'text': raw_text,
-                'payload': value,
-                'refs': refs,
-                'preview': first or '(attachment)',
-            })
-            view.render_queue()
-            view.editor.grab_focus()
-            self.notice('Queue paused.' if session.queue_paused else
-                        f'Queued · will send when {session.brand.name} is ready.' if starting and not working else
-                        'Queued · will send when the agent finishes.')
+            self.enqueue(view,session,raw_text,value,
+                         'Queue paused.' if session.queue_paused else
+                         f'Queued · will send when {session.brand.name} is ready.' if starting and not working else
+                         'Queued · will send when the agent finishes.')
             return
         refs = list(session.dropped)
         self._submit_payload(view,session,raw_text,value,refs)
+
+    def not_ready(self,session):
+        """Why a message can't go to the CLI right now, in a few words."""
+        name = session.brand.name if session.brand else 'The agent'
+        if session.direct:
+            return 'The CLI input is open'
+        if not session.agent_active():
+            return f'{name} is not in front in this tab'
+        screen = session.screen()
+        if session.state=='approval' or approvals.parse(screen):
+            return f'{name} is asking something. Answer it first'
+        if session.state=='working' or infer(screen)=='working':
+            return f'{name} is working'
+        return None
+
+    def enqueue(self,view,session,raw_text,value,note):
+        """Hold a message in the visible queue: it sends once the agent is ready."""
+        # Queue message while the agent is busy so the user can keep writing or cancel it.
+        refs = list(session.dropped)
+        files = dict(session.dropped)
+        # Dropped paths belong to the user. Clipboard files are owned by the
+        # runtime directory. Cancelling a message never unlinks either.
+        view.attachments.clear()
+        session.draft.set_text('')
+        first = next((l.strip() for l in raw_text.splitlines() if l.strip()),'')
+        if len(raw_text.splitlines())>1:
+            first += f' (+{len(raw_text.splitlines())-1} lines)'
+        if refs:
+            first = (first + ' ' if first else '') + f'[{len(refs)} image{"s" if len(refs)!=1 else ""}]'
+        session.queue.append({
+            'id': uuid.uuid4().hex,
+            'text': raw_text,
+            'payload': value,
+            'refs': refs,
+            'files': files,
+            'preview': first or '(attachment)',
+        })
+        view.render_queue()
+        view.editor.grab_focus()
+        self.notice(note)
+
 
     def _submit_payload(self,view,session,raw_text,value,refs,from_queue=None):
         # Delivery belongs to a PTY, not to the short-lived widget for its tab.
@@ -2156,6 +2456,8 @@ class Project(Gtk.ApplicationWindow):
             elif from_queue is not None:
                 session.queue.insert(0,from_queue)
                 session.queue_paused = True
+            if not sent:
+                session.inserted = raw_text
             v = current()
             if v:
                 v.sending = False
@@ -2170,15 +2472,28 @@ class Project(Gtk.ApplicationWindow):
                     v.editor.grab_focus()
                     v.pulse_sent()
                 if not sent:
-                    session.inserted = raw_text
                     v.show_panel('input',session.screen(),session.cursor_line())
                     self.notice('Check the agent input before pressing Enter.')
                 v.changed()
+            elif not sent and from_queue is not None:
+                self.notice(f'{session.title} · queued message paused. Check its input.')
             return False
 
+        if not session.sending and not ready():
+            # The hidden terminal may have scrolled up: its screen is then
+            # stale. Return it to the bottom and look again.
+            adj = session.term.get_vadjustment()
+            adj.set_value(adj.get_upper()-adj.get_page_size())
         if session.sending or not ready():
             if from_queue is None:
-                self.notice('Waiting for the agent to accept input. Your draft is saved.')
+                if session.sending:
+                    self.notice('Still sending your last message. Your draft is saved.')
+                elif not view:
+                    self.notice(f'{self.not_ready(session) or "The agent is not ready"}. Your draft is saved.')
+                else:
+                    # Hold it in the visible queue: it sends once the agent is ready.
+                    reason = self.not_ready(session) or f'{brand.name} is not ready yet'
+                    self.enqueue(view,session,raw_text,value,f'{reason} · Queued, will send after.')
             return
         screen,cursor = session.screen(),session.cursor_line()
         if not parsing.prompt_ready(screen,cursor,brand):
@@ -2202,13 +2517,23 @@ class Project(Gtk.ApplicationWindow):
             view.attachments.set_sensitive(False)
             view.editor.set_editable(False)
         session.term.paste_text(value)
-        deadline = GLib.get_monotonic_time()+(1800000 if '\n' in value else 1200000)
+        deadline = GLib.get_monotonic_time()+(2400000 if '\n' in value else 1800000)
         def confirm():
-            if ready():
-                if parsing.echoed(session.screen(),session.cursor_line(),value):
-                    return finish(True)
-                if GLib.get_monotonic_time()<deadline:
-                    return True
+            try:
+                return check()
+            except Exception:
+                # Never leave the tab stuck "sending" after an error.
+                traceback.print_exc()
+                return finish(False)
+        def check():
+            if session.pid!=pid or session.brand!=brand or not session.agent_active():
+                return finish(False)
+            if ready() and parsing.echoed(session.screen(),session.cursor_line(),value):
+                return finish(True)
+            # A CLI can redraw, scroll or flash a spinner while it takes a
+            # paste. One such frame isn't a failure: wait out the deadline.
+            if GLib.get_monotonic_time()<deadline:
+                return True
             return finish(False)
         GLib.timeout_add(24,confirm)
 
@@ -2267,8 +2592,12 @@ class Project(Gtk.ApplicationWindow):
         entry.connect('activate',save)
         panel.append(button('Save',save))
         d.present()
+        entry.grab_focus()
 
     def find(self):
+        if self.composer and not self.active.direct:
+            self.composer.open_find()
+            return
         t = self.active.term
         d,panel,_ = self.popup('Find in scrollback')
         entry = Gtk.Entry(placeholder_text='Search text · Enter for next match')
@@ -2282,8 +2611,12 @@ class Project(Gtk.ApplicationWindow):
                 t.search_find_next()
         entry.connect('changed',search)
         entry.connect('activate',lambda *_:t.search_find_next())
-        panel.append(button('Previous match', t.search_find_previous))
+        controls = box(spacing=8,halign=Gtk.Align.END)
+        controls.append(button('Previous match', t.search_find_previous))
+        controls.append(button('Next match', t.search_find_next))
+        panel.append(controls)
         d.present()
+        entry.grab_focus()
 
     def usage(self):
         d,panel,_ = self.popup('Harness usage',890,470)
@@ -2369,24 +2702,156 @@ class Project(Gtk.ApplicationWindow):
         load()
 
     def help(self):
-        d,panel,_ = self.popup('Relay shortcuts',440)
-        for key,(title,_) in KEYS.items():
-            line = box()
-            line.append(label(title,hexpand=True))
-            line.append(label('Ctrl  Shift  '+key.upper(), 'small'))
-            panel.append(line)
-        panel.append(label('Ctrl Space     Switch projects · Enter expands sessions'))
-        panel.append(label('Enter / Shift Enter     Send (or queue while working) / New line'))
-        panel.append(label('↑ / ↓     Cycle prompt history in chat'))
-        panel.append(label('Ctrl Enter     Run selection or review draft in terminal'))
-        panel.append(label('Ctrl Tab  /  Ctrl Shift Tab     Cycle terminals'))
-        panel.append(label('Ctrl +  /  −  /  0     Zoom in, out, reset'))
-        panel.append(label('Ctrl C     Copy selection or send Ctrl C to the agent'))
-        panel.append(label('Ctrl Shift D     Start or stop local dictation'))
-        panel.append(label('Codex     F8 voice call / end · F9 mute'))
-        panel.append(label('Antigravity     F6 voice call / mute · Esc end'))
-        panel.append(label(f'Relay {VERSION}','version'))
+        self.settings('shortcuts')
+
+    def settings(self,page='appearance'):
+        """Relay-wide settings: text, the agents' connection, and keyboard shortcuts."""
+        d,panel,_ = self.popup('Relay settings',600)
+        # A fixed size: pages swap in place rather than resizing the window.
+        d.set_resizable(False)
+        panel.add_css_class('settings')
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,width_request=560)
+        switcher = Gtk.StackSwitcher(stack=stack,halign=Gtk.Align.CENTER)
+        panel.append(switcher)
+        panel.append(stack)
+        stack.add_titled(self.appearance_page(),'appearance','Appearance')
+        stack.add_titled(self.agents_page(d),'agents','Agents')
+        stack.add_titled(self.shortcuts_page(),'shortcuts','Shortcuts')
+        stack.set_visible_child_name(page)
         d.present()
+
+    def appearance_page(self):
+        prefs = self.app.prefs
+        page = box(True,spacing=12)
+        def row(title,detail,control):
+            line = box(spacing=12)
+            text = box(True,spacing=2,hexpand=True)
+            text.append(label(title,'setting-title'))
+            text.append(label(detail,'small'))
+            line.append(text)
+            control.set_valign(Gtk.Align.CENTER)
+            line.append(control)
+            page.append(line)
+        size = box(spacing=6)
+        size_label = label(f'{prefs.read_size} px','setting-value',width_chars=6)
+        size_label.set_xalign(.5)
+        def step(delta):
+            prefs.set('read_size',prefs.read_size+delta)
+            size_label.set_text(f'{prefs.read_size} px')
+        for text,delta in (('−',-1),(None,0),('+',1)):
+            if text is None:
+                size.append(size_label)
+                continue
+            b = fx.icon_control(Gtk.Button(label=text,focus_on_click=False,
+                                           tooltip_text='Smaller' if delta<0 else 'Larger'),compact=True)
+            b.connect('clicked',lambda *_,d=delta: step(d))
+            size.append(b)
+        row('Text size','Every chat. Ctrl + and Ctrl − change it from any chat, Ctrl 0 resets.',size)
+        family = Gtk.DropDown.new_from_strings(['System sans','Monospace','Serif'])
+        family.set_selected(prefs.read_family)
+        family.connect('notify::selected',lambda w,*_: prefs.set('read_family',w.get_selected()))
+        row('Chat font','The font for replies in the chat view.',family)
+        motion = Gtk.Switch(active=prefs.animate)
+        motion.connect('notify::active',lambda w,*_: prefs.set('animate',w.get_active()))
+        row('Animate responses','Fade in new text and glide the scroll.',motion)
+        return page
+
+    def agents_page(self,dialog):
+        conn = self.app.connection
+        page = box(True,spacing=10)
+        page.append(label('Relay connection','setting-title'))
+        about = label('Agents can ask Relay which tab and project they are in and what the other '
+                      'agents there are doing. Each tab lists what its agent asked.','small',wrap=True,
+                      max_width_chars=70)
+        about.set_ellipsize(Pango.EllipsizeMode.NONE)
+        page.append(about)
+        if conn is None:
+            page.append(label('The connection is off for this run (RELAY_CONNECT=0).','small'))
+            return page
+        rows = box(True,spacing=6)
+        rows.add_css_class('harness-list')
+        page.append(rows)
+        actions = box(spacing=8)
+        connect = Gtk.Button(label='Connect all harnesses',focus_on_click=False)
+        connect.add_css_class('suggested-action')
+        remove = Gtk.Button(label='Remove from all',focus_on_click=False)
+        remove.add_css_class('flat')
+        actions.append(connect)
+        actions.append(remove)
+        page.append(actions)
+        result = label('','small',wrap=True,max_width_chars=70)
+        result.set_ellipsize(Pango.EllipsizeMode.NONE)
+        page.append(result)
+        files = ', '.join(str(h.config()).replace(str(Path.home()),'~') for h in relay_connection.HARNESSES)
+        note = label(f'Uses each harness\'s own mcp add and mcp remove, which change {files}. '
+                     'Chats already running connect when restarted. Another server named relay is left alone.',
+                     'small',wrap=True,max_width_chars=70)
+        note.set_ellipsize(Pango.EllipsizeMode.NONE)
+        note.add_css_class('dim-note')
+        page.append(note)
+        colors = {'live':'#8fd3b6','ready':'#c9d6a3','conflict':'#f4ad70','off':'#8a8f98','missing':'#5d626b'}
+        def render():
+            clear(rows)
+            ours = False
+            for h in relay_connection.HARNESSES:
+                state,detail = relay_connection.harness_status(h,conn.launcher,conn.live_tabs(h.provider))
+                ours |= h.registered()==str(conn.launcher)
+                line = box(spacing=10)
+                line.add_css_class('harness-row')
+                line.append(brand_mark(parsing.BRANDS[h.provider]))
+                line.append(label(h.name,'setting-title',hexpand=True))
+                status = Gtk.Label(xalign=1)
+                status.set_markup(f'<span foreground="{colors[state]}">●</span>  {GLib.markup_escape_text(detail)}')
+                status.add_css_class('small')
+                line.append(status)
+                rows.append(line)
+            remove.set_visible(ours)
+            return False
+        def run(job,verb):
+            connect.set_sensitive(False)
+            remove.set_sensitive(False)
+            result.set_text(f'{verb}…')
+            def work():
+                outcome = job(conn.launcher)
+                def done():
+                    connect.set_sensitive(True)
+                    remove.set_sensitive(True)
+                    result.set_text('  ·  '.join(f'{h.name}: {message}' for h,_,message in outcome)
+                                    or 'No harness needed a change.')
+                    render()
+                    return False
+                GLib.idle_add(done)
+            threading.Thread(target=work,daemon=True).start()
+        connect.connect('clicked',lambda *_: run(relay_connection.connect_all,'Setting up'))
+        remove.connect('clicked',lambda *_: run(relay_connection.disconnect_all,'Removing'))
+        conn.watchers.append(render)
+        dialog.connect('destroy',lambda *_: render in conn.watchers and conn.watchers.remove(render))
+        render()
+        return page
+
+    def shortcuts_page(self):
+        page = box(True,spacing=7,margin_end=8)
+        def line(keys,title):
+            row = box()
+            row.append(label(title,hexpand=True))
+            row.append(label(keys,'small'))
+            page.append(row)
+        for key,(title,_) in KEYS.items():
+            line('Ctrl  Shift  '+key.upper(),title)
+        line('Ctrl Space','Switch projects · Enter expands sessions')
+        line('Enter  /  Shift Enter','Send (or queue while working) / New line')
+        line('↑  /  ↓','Cycle prompt history in chat')
+        line('Ctrl Enter','Run selection or review draft in terminal')
+        line('Ctrl Tab  /  Ctrl Shift Tab','Cycle terminals')
+        line('Ctrl 1–9','Jump to tab (9 for last)')
+        line('Ctrl +  /  −  /  0','Text size in chats, zoom in terminals')
+        line('Ctrl C','Copy selection or send Ctrl C to the agent')
+        line('Ctrl Shift D','Start or stop local dictation')
+        line('F8  /  F9','Codex voice call or end  /  mute')
+        line('F6  /  Esc','Antigravity voice call or mute  /  end')
+        page.append(label(f'Relay {VERSION}','version'))
+        return Gtk.ScrolledWindow(child=page,propagate_natural_height=True,max_content_height=440,
+                                  hscrollbar_policy=Gtk.PolicyType.NEVER)
 
 class Relay(Gtk.Application):
     def __init__(self):
@@ -2398,6 +2863,9 @@ class Relay(Gtk.Application):
         self.cleaning = False
         self.runtime = tempfile.TemporaryDirectory(prefix='relay-')
         self.start = Path.cwd()
+        self.connection = None
+        self.prefs = Prefs()
+        self.prefs.listeners.append(self.prefs_changed)
 
     def clear_ids(self):
         self.alt_held = False
@@ -2437,6 +2905,11 @@ class Relay(Gtk.Application):
         css.load_from_path(str(ROOT/'ui'/'style.css'))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if os.environ.get('RELAY_CONNECT','1')!='0':
+            try:
+                self.connection = Connection(self)
+            except (OSError,GLib.Error) as e:
+                print(f'Relay connection unavailable: {e}',file=sys.stderr)
         GLib.timeout_add(750,self.poll)
         GLib.idle_add(self.maintain_once)
         GLib.timeout_add_seconds(3600,self.maintain)
@@ -2462,6 +2935,17 @@ class Relay(Gtk.Application):
                 self.cleaning = False
         threading.Thread(target=sweep,daemon=True).start()
         return True
+
+    def prefs_changed(self,key):
+        # Text settings are Relay-wide: every open chat follows at once.
+        for w in self.projects.values():
+            if w.composer:
+                w.composer.apply_font()
+
+    def do_shutdown(self):
+        if self.connection:
+            self.connection.close()
+        Gtk.Application.do_shutdown(self)
 
     def do_activate(self):
         if self.projects:
@@ -2498,6 +2982,8 @@ class Relay(Gtk.Application):
                     w.drain_queue(s)
             if changed or self.polls%20==1:
                 w.load_titles()
+        if self.connection and self.connection.links:
+            self.connection.prune()     # An agent that stopped loses its links.
         if changed:
             self.refresh()
         return True

@@ -262,6 +262,9 @@ def live_key(pid):
         group = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[5])
         proc = Path(f'/proc/{group}')
         name = (proc/'comm').read_text().strip().lstrip('.').removesuffix('-wrapped')
+        args = [a for a in (proc/'cmdline').read_bytes().decode(errors='replace').split('\0') if a]
+        if name not in PROVIDERS:
+            name = next((Path(a).stem for a in args[:3] if Path(a).stem in PROVIDERS), '')
         if name=='claude':
             root = Path(os.getenv('CLAUDE_CONFIG_DIR',Path.home()/'.claude'))
             try:
@@ -279,7 +282,6 @@ def live_key(pid):
                 except OSError:
                     continue
         if name in PROVIDERS:
-            args = (proc/'cmdline').read_bytes().decode().split('\0')
             for flag in ('--resume','--conversation','resume','-r'):
                 if flag in args:
                     return name,str(UUID(args[args.index(flag)+1]))

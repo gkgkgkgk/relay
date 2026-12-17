@@ -32,7 +32,7 @@ def check():
     print(f'Relay {VERSION} · Python {sys.version.split()[0]} · GTK {Gtk.get_major_version()}.{Gtk.get_minor_version()}'
           f' · VTE {Vte.get_major_version()}.{Vte.get_minor_version()}')
     optional = [exe for key,exe in (('RELAY_RECORDER','pw-record'),('RELAY_WHISPER','whisper-cli'))
-                if not shutil.which(os.getenv(key,exe))]
+                if not shutil.which(os.getenv(key) or exe)]
     if not Path(os.getenv('RELAY_VOICE_MODEL','')).is_file():
         optional.append('RELAY_VOICE_MODEL')
     print('Optional audio dependencies missing — '+', '.join(optional) if optional

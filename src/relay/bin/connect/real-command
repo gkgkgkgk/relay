@@ -1,0 +1,14 @@
+# Sourced by Relay's agent shims: find the real command on PATH, past this folder.
+relay_real() {
+  local here dir
+  here=$(cd "$(dirname "${BASH_SOURCE[1]}")" && pwd -P)
+  local IFS=:
+  for dir in $PATH; do
+    [[ -n $dir && $(cd "$dir" 2>/dev/null && pwd -P) != "$here" ]] || continue
+    if [[ -x $dir/$1 && ! -d $dir/$1 ]]; then
+      printf '%s\n' "$dir/$1"
+      return 0
+    fi
+  done
+  return 1
+}

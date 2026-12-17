@@ -224,6 +224,7 @@ class StartupQueue(unittest.TestCase):
         banner = '      ▄▀▀▄        Antigravity CLI 1.5.29\n     ▀▀▀▀▀▀       Gemini 4 Neon (Medium)\n'
         w = NS(composer=view,active=session,visible_text=lambda:banner,notice=notices.append,
                _submit_payload=lambda *a:self.fail('sent before the prompt was up'))
+        w.enqueue = lambda *a: Project.enqueue(w,*a)
         Project.send_live(w)
         self.assertEqual([m['payload'] for m in session.queue],['hello agent'])
         self.assertEqual(text[0],'')
@@ -232,3 +233,63 @@ class StartupQueue(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SendConfirmation(unittest.TestCase):
+    LONG = ('can you take a look at the sidebar layout and tell me whether the spacing between project rows feels '
+            'consistent with the tab bar, and also whether the accent colors read well')
+
+    def agy_screen(self,text):
+        words,rows,row = text.split(),[],'>'
+        for word in words:
+            if len(row)+1+len(word)>60:
+                rows.append(row)
+                row = ' '
+            row += ' '+word
+        rows.append(row)
+        # Antigravity keeps its input near the top, with empty rows below in a tall window.
+        return '\n'.join(['Antigravity CLI','─'*60,*rows,'─'*60,' '*40+'auto · Gemini 4 Neon']+['']*25),rows[-1]
+
+    def test_long_message_wrapped_in_a_tall_terminal_is_echoed(self):
+        screen,last = self.agy_screen(self.LONG)
+        self.assertGreater(len(screen.splitlines())-screen.splitlines().index(last),12)
+        self.assertTrue(parsing.echoed(screen,(10,last),self.LONG))
+        self.assertFalse(parsing.echoed(screen,(10,last),self.LONG.replace('sidebar','header')))
+
+    def test_one_busy_frame_does_not_fail_the_send(self):
+        from unittest.mock import Mock, patch
+        from relay.app import Project, GLib
+        adj = NS(get_page_size=lambda:20,get_upper=lambda:20,get_value=lambda:0)
+        term = Mock()
+        term.get_vadjustment.return_value = adj
+        screens = iter(['• Working (1s · esc to interrupt)\n› hello',  # a spinner frame mid-paste
+                        '› hello'])
+        current = ['› ']
+        session = NS(term=term,pid=5,brand=parsing.BRANDS['codex'],queue=[],settle=None,
+                     agent_active=lambda:True,state='unknown',direct=None,sending=False,image_refs=[],
+                     screen=lambda:current[0],cursor_line=lambda:(2,current[0]),queue_after=0,
+                     queue_paused=False,dropped={},draft=NS(set_text=lambda t:None),inserted='')
+        w = NS(composer=None,_record_sent=Mock(),notice=Mock())
+        with patch.object(GLib,'timeout_add') as timer:
+            Project._submit_payload(w,None,session,'hello','hello',[])
+            confirm = timer.call_args.args[1]
+            current[0] = next(screens)
+            self.assertTrue(confirm(),'keeps waiting through a busy frame')
+            current[0] = next(screens)
+            confirm()
+        term.feed_child.assert_called_once_with(b'\r')
+        w._record_sent.assert_called_once_with(session,'hello')
+
+    def test_enter_in_the_cli_input_clears_the_draft_it_came_from(self):
+        from unittest.mock import Mock
+        from relay.app import Project, GLib
+        text = ['hello agent']
+        draft = NS(get_text=lambda *a:text[0],get_bounds=lambda:(0,0),set_text=lambda t:text.__setitem__(0,t))
+        session = NS(draft=draft,inserted='hello agent',input_sent_at=0)
+        w = NS(composer=None,_record_sent=Mock())
+        Project.input_done(w,session)          # Closed without Enter, such as Esc.
+        self.assertEqual(text[0],'hello agent')
+        session.input_sent_at = GLib.get_monotonic_time()
+        Project.input_done(w,session)
+        self.assertEqual((text[0],session.inserted),('',''))
+        w._record_sent.assert_called_once_with(session,'hello agent')
