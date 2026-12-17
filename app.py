@@ -1937,7 +1937,7 @@ class Project(Gtk.ApplicationWindow):
             d.set_transient_for(None)
             # Allow pending input-method callbacks to finish on the
             # still-realized X11 surface, as for the switcher below.
-            GLib.timeout_add(250,d.destroy)
+            GLib.timeout_add(250,d.destroy,priority=GLib.PRIORITY_LOW)
             return True
         d.connect('close-request',closed)
         panel = box(True,spacing=9)
@@ -2106,7 +2106,13 @@ class Project(Gtk.ApplicationWindow):
         self.move_switch = move
         self.update_results = populate
         populate()
-        search.grab_focus()
+        # A shortcut can replace the switcher before the first frame. Don't
+        # give IBus a cursor on an entry that was never shown.
+        def focus_search():
+            if self.switch_results is results and search.get_mapped():
+                search.grab_focus()
+            return False
+        GLib.idle_add(focus_search,priority=GLib.PRIORITY_HIGH_IDLE)
 
     def dismiss_switch(self):
         self.update_results = self.switch_results = self.move_switch = None
@@ -2115,11 +2121,11 @@ class Project(Gtk.ApplicationWindow):
         # search field in that same frame can leave its X11 callback with
         # no surface. Hide now and let GTK drain the pending callbacks.
         shade = self.shade
-        shade.hide()
-        GLib.timeout_add(250,self.overlay.remove_overlay,shade)
-        self.shade = None
         if self.active:
             self.composer.focus_input() if self.composer else self.active.term.grab_focus()
+        shade.hide()
+        GLib.timeout_add(250,self.overlay.remove_overlay,shade,priority=GLib.PRIORITY_LOW)
+        self.shade = None
         GLib.idle_add(self.restore_agent)
 
 
