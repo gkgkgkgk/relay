@@ -29,7 +29,7 @@ def foreground(pid):
 # Structural matcher for live CLI thinking/spinner lines across harnesses.
 _SPINNER_CHARS = r'✻✳✽✶✢·•◦⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒◜◝◞◟●○◌◍◎✴✵✷✸✹✺✼✾✿❀❁❂❃❇❈❉❊❋'
 _THINKING_LINE = re.compile(
-    rf'^\s*[{_SPINNER_CHARS}]\s+'
+    rf'^\s*[{_SPINNER_CHARS}*∗]\ufe0f?\s+'
     r'(?:(?P<verb>[A-Za-z][A-Za-z0-9\s-]{1,36})(?:…|\.{3})(?:\s*\((?P<meta1>[^)]*)\))?'
     r'|(?P<verb2>[^(\n]{1,42}?)\s*\((?P<meta2>[^)]*(?:\d+[ms]\b|tokens?|esc|interrupt|cancel|thinking)[^)]*)\))\s*$',
     re.I,
@@ -37,6 +37,19 @@ _THINKING_LINE = re.compile(
 _TOKENS_RE = re.compile(r'(?:[↑↓]\s*)?(\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?)',re.I)
 _ELAPSED_RE = re.compile(r'\b(\d+h\s*\d+m|\d+m\s*\d+s|\d+s)\b',re.I)
 _STOP_HINT = re.compile(r'^(?:press\s+)?(?:esc(?:ape)?|ctrl\+c)\s+(?:to\s+)?(interrupt|stop|cancel)\b')
+_INTERRUPT = re.compile(r'(?:^|\s+[·•]\s+)esc to interrupt(?=$|\s+[·•]\s+)',re.I)
+
+
+def interrupt_footer(line):
+    """Claude combines the stop hint with mode and navigation controls."""
+    line = line.strip()
+    return bool(_INTERRUPT.search(line) and
+                (line.lower().startswith('esc to interrupt') or
+                 re.match(r'^(?:[⏵▶]+ |← for |.*?\(shift\+tab to cycle\))',line,re.I)))
+
+
+def strip_interrupt(line):
+    return _INTERRUPT.sub('',line).lstrip(' ·•') if interrupt_footer(line) else line
 
 
 @dataclass(frozen=True)
@@ -58,9 +71,11 @@ def parse_thinking_line(line):
     tokens = re.sub(r'\s+', ' ', tok[1].strip()) if tok else ''
     elapsed = re.sub(r'\s+', ' ', el[1].strip()) if el else ''
     verb = (m.group('verb') or m.group('verb2') or '').strip().rstrip('.…')
+    if line[0]=='*' and not meta and not verb.lower().endswith('ing'):
+        return None
     # Ordinary bullets with durations are common in test reports. Require a
     # stronger indication of live activity before hiding a line of output.
-    if (line[0] in '•·●○' and not m.group('verb') and not tok
+    if (line[0] in '*•·●○' and not m.group('verb') and not tok
             and not re.search(r'\b(?:esc(?:ape)?|interrupt|cancel)\b',meta,re.I)
             and not re.match(r'^(?:working|thinking|reasoning|planning|processing|generating)\b',verb,re.I)):
         return None
@@ -86,7 +101,7 @@ def infer(screen):
         return 'approval'
     for i in range(max(0,len(lines)-5),len(lines)):
         hint = _STOP_HINT.match(lines[i])
-        if hint and (hint[1]!='cancel' or i>=start):
+        if (hint and (hint[1]!='cancel' or i>=start)) or interrupt_footer(lines[i]):
             return 'working'
     raw_tail = [re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$', '', l.strip()).strip()
                 for l in screen.splitlines() if l.strip()][-6:]

@@ -55,6 +55,28 @@ class AgentPresentation(unittest.TestCase):
             self.assertEqual(info.elapsed, exp_time)
             self.assertEqual(info.tokens, exp_tok)
 
+    def test_claude_spinner_frames_and_embedded_stop_hint(self):
+        from activity import infer
+        from interface import parse_screen
+        controls = ('\n          ◐ medium · /effort\n──────────\n❯ \n──────────'
+                    '\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents')
+        self.assertEqual(infer('Answer'+controls),'working')
+        for frame in '·✢*✶✻✽':
+            for meta in ('',' (5s · ↓ 4 tokens · thinking)'):
+                screen = f'Answer\n●\n{frame}\xa0Proofing…{meta}'+controls
+                with self.subTest(frame=frame,meta=meta):
+                    body,footer,info = parse_screen(screen)
+                    self.assertEqual(body,'Answer')
+                    self.assertIn('auto mode on',footer)
+                    self.assertIn('/effort',footer)
+                    self.assertNotIn('interrupt',footer)
+                    self.assertEqual(info.verb,'Proofing')
+                    self.assertEqual(infer(screen),'working')
+                    self.assertEqual(infer(f'{frame} Proofing…{meta}\n❯ '),'working')
+        text = '* Unit tests (12s)\n* More details…'
+        self.assertEqual(parse_screen(text),(text,'',None))
+        self.assertEqual(infer(text),'unknown')
+
     def test_reflow_prose_preserves_structure_and_colors(self):
         from interface import reflow_prose, line_key
         wrapped = (

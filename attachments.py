@@ -8,6 +8,7 @@ import gi
 gi.require_version('Gtk','4.0')
 from gi.repository import Gtk, Gdk, Gio, GLib, GdkPixbuf
 from preview import IMAGES
+import fx
 
 _WORKERS = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-attachment')
 _LIMIT = 20_000_000
@@ -80,8 +81,9 @@ class Attachments(Gtk.Box):
                               alternative_text='Image attachment')
         picture.set_size_request(74,58)
         tile.set_child(picture)
-        remove = Gtk.Button(label='×',focus_on_click=False,tooltip_text='Remove image',
+        remove = Gtk.Button(icon_name='window-close-symbolic',focus_on_click=False,tooltip_text='Remove image',
                             valign=Gtk.Align.START,halign=Gtk.Align.END)
+        fx.icon_control(remove,compact=True)
         remove.add_css_class('attachment-remove')
         def clicked(*_):
             if self._active():

@@ -13,7 +13,7 @@ from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
 from preview import IMAGES
 import actions
 import approvals
-from activity import parse_thinking_line
+from activity import parse_thinking_line, strip_interrupt, interrupt_footer
 import fx
 import html as _html
 from pathlib import Path
@@ -40,7 +40,7 @@ BY_NAME = {b.name:b for b in BRANDS.values()}
 _RULE = re.compile(r'^[─━═╭╰╮╯┌└┐┘\s]{5,}$')
 _PROMPT = re.compile(r'^[❯›>]\s*(.*)$')
 _HINT = re.compile(r'^(?:Try ["“\']|Ask Codex\b|Type (?:a |your |/)|Press |Implement \{|Explain this codebase|Find and fix a bug|Write tests for |Summarize recent commits|Improve documentation in |Run /review\b)',re.I)
-_FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrupt|shift\+tab to cycle|[⏵▶]+ .*?mode on|← for .*?shortcuts|(?:gpt-|o[1-9]-|codex-|claude-|gemini-).*?[·•]|\d+% context left)',re.I)
+_FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrupt|shift\+tab to cycle|[◐◑◒◓○●]\s+\w+\s+·\s+/effort$|[⏵▶]+ .*?mode on|← for .*?shortcuts|(?:gpt-|o[1-9]-|codex-|claude-|gemini-).*?[·•]|\d+% context left)',re.I)
 _ART = re.compile(r'[\u2580-\u259f]{2,}|[╭╮╰╯┌┐└┘│]')
 _PASTE_CHIP = re.compile(r'\[Pasted\s+(?:text|content|image|clipboard)[^\]]*\]',re.I)
 
@@ -238,6 +238,8 @@ def parse_screen(text,cursor=None):
         elif (info := parse_thinking_line(line)) is not None:
             thinking = thinking or info
             lines.pop()
+        elif thinking and line in ('●','⏺'):
+            lines.pop()
         else:
             break
     pinned = []
@@ -248,6 +250,7 @@ def parse_screen(text,cursor=None):
         if (info := parse_thinking_line(line)) is not None:
             thinking = thinking or info
             continue
+        line = strip_interrupt(line)
         line = re.sub(r'^(?:← for .*?·\s*)?\? for shortcuts\s*','',line,flags=re.I)
         if line and not line.lower().startswith(('esc to interrupt','ctrl+c to interrupt','shift+tab to cycle')) and line not in pinned:
             pinned.append(line)
@@ -678,6 +681,7 @@ class LiveView(Gtk.Box):
         self.status = Gtk.Label(xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
         self.status.add_css_class('small')
         self.started_work = 0
+        self.sent_until = 0
         self.thinking_info = None
         # A transcription can outlive the tab's previous set of widgets.
         self.voice = session.dictation or Voice(self)
@@ -685,7 +689,8 @@ class LiveView(Gtk.Box):
         header.append(self.status)
         def control(text,fn):
             b = Gtk.Button(label=text,focus_on_click=False)
-            b.add_css_class('flat')
+            b.set_tooltip_text('Zoom in' if text=='+' else 'Zoom out')
+            fx.icon_control(b,compact=True)
             b.connect('clicked',lambda *_:fn())
             return b
         menu = Gtk.MenuButton(label='Aa',tooltip_text='Text and animation',has_frame=False)
@@ -722,8 +727,8 @@ class LiveView(Gtk.Box):
         self.end_mark = self.buf.create_mark('end',self.buf.get_end_iter(),False)
         self.buf.create_tag('grid',family='monospace',pixels_above_lines=1,pixels_below_lines=1,
                             wrap_mode=Gtk.WrapMode.NONE,foreground=self.brand.accent)
-        self.buf.create_tag('heading',scale=1.07,weight=700,foreground=self.brand.accent,pixels_above_lines=9,pixels_below_lines=4)
-        self.buf.create_tag('code',family='monospace',scale=.95,foreground='#c3d9e8',paragraph_background='#1c2127',left_margin=10,pixels_above_lines=2,pixels_below_lines=2)
+        self.heading_tag = self.buf.create_tag('heading',weight=700,foreground=self.brand.accent,pixels_above_lines=9,pixels_below_lines=4)
+        self.code_tag = self.buf.create_tag('code',family='monospace',foreground='#c3d9e8',paragraph_background='#1c2127',left_margin=10,pixels_above_lines=2,pixels_below_lines=2)
         self.buf.create_tag('added',foreground='#a3dbad',paragraph_background='#1b3224')
         self.buf.create_tag('removed',foreground='#f3aaa8',paragraph_background='#392323')
         self.buf.create_tag('hunk',foreground='#9fc6f9',paragraph_background='#1f2c3d')
@@ -844,7 +849,7 @@ class LiveView(Gtk.Box):
         self.apply_font()
         bottom.append(line)
         self.mic = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER)
-        self.mic.add_css_class('flat')
+        fx.icon_control(self.mic)
         self.mic.add_css_class('mic')
         self.mic.connect('clicked',self.voice.toggle)
         self.mic_state = ''
@@ -852,14 +857,14 @@ class LiveView(Gtk.Box):
         self.stop_btn = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,visible=False,
                                    tooltip_text='Stop task  Esc')
         self.stop_btn.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'stop.svg')))
-        self.stop_btn.add_css_class('flat')
+        fx.icon_control(self.stop_btn)
         self.stop_btn.add_css_class('stop-btn')
         self.stop_btn.connect('clicked',lambda *_: window.stop_live())
         line.append(self.stop_btn)
         self.insert = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,
                                  tooltip_text='Send  Enter')
         self.insert.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'send.svg')))
-        self.insert.add_css_class('flat')
+        fx.icon_control(self.insert)
         self.insert.add_css_class('send-btn')
         self.insert.connect('clicked',lambda *_: window.send_live())
         line.append(self.insert)
@@ -915,11 +920,11 @@ class LiveView(Gtk.Box):
             row.append(preview)
             if paused and idx==0:
                 resume = Gtk.Button(icon_name='media-playback-start-symbolic',focus_on_click=False,tooltip_text='Resume sending queued messages')
-                resume.add_css_class('flat')
+                fx.icon_control(resume,compact=True)
                 resume.connect('clicked',lambda *_: self.window.resume_queue(self.session))
                 row.append(resume)
-            cancel = Gtk.Button(label='×',focus_on_click=False,tooltip_text='Cancel queued message')
-            cancel.add_css_class('flat')
+            cancel = Gtk.Button(icon_name='window-close-symbolic',focus_on_click=False,tooltip_text='Cancel queued message')
+            fx.icon_control(cancel,compact=True)
             cancel.add_css_class('queue-cancel')
             cancel.connect('clicked',lambda *_,qid=item['id']: self.window.cancel_queued(self.session,qid))
             row.append(cancel)
@@ -1119,14 +1124,17 @@ class LiveView(Gtk.Box):
         if not working and self.session.state in ('completed','failed','shell','approval'):
             self.thinking_info = None
         voice = self.voice.state
-        pill = voice or (working or self.sending) and state not in ('approval','failed')
+        if working or state!='unknown' or self.session.direct:
+            self.sent_until = 0
+        delivering = self.sending or now<self.sent_until
+        pill = voice or (working or delivering) and state not in ('approval','failed')
         pill = bool(pill) and not self.session.direct
         self.pill.set_shown(pill,animate)
         if voice=='listening':
             words,meta = 'Listening',self.voice.status()
         elif voice=='transcribing':
             words,meta = 'Transcribing',''
-        elif self.sending:
+        elif delivering:
             words,meta = 'Sending',''
         else:
             seconds = (now-self.started_work)//1000000 if self.started_work else 0
@@ -1160,6 +1168,7 @@ class LiveView(Gtk.Box):
                 self.mic.remove_css_class('recording')
             icon = 'stop.svg' if recording else 'mic.svg'
             self.mic.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/icon)))
+            self.mic.update_property([Gtk.AccessibleProperty.LABEL],['Stop and transcribe' if recording else 'Dictate locally'])
             self.mic.set_tooltip_text('Stop and transcribe  Ctrl Shift D' if recording else
                                       'Dictate locally  Ctrl Shift D')
         self.mic.set_sensitive(not self.sending and voice!='transcribing')
@@ -1168,7 +1177,10 @@ class LiveView(Gtk.Box):
                               'completed':'Completed'}.get(state,''))
         self.stop_btn.set_visible(working and state!='approval')
         has_draft = bool(self.session.draft.get_char_count() or self.session.dropped)
-        self.insert.set_tooltip_text('Queue message  Enter' if working else 'Send  Enter')
+        action = 'Queue message' if working else 'Send'
+        if self.insert.get_tooltip_text()!=action+'  Enter':
+            self.insert.set_tooltip_text(action+'  Enter')
+            self.insert.update_property([Gtk.AccessibleProperty.LABEL],[action])
         self.insert.set_sensitive(not self.sending and not self.attachments.pending
                                   and not voice and state!='approval' and has_draft)
         if (self.session.queue and not self.session.queue_paused and not self.sending
@@ -1350,10 +1362,18 @@ class LiveView(Gtk.Box):
                 # The card shows the approval/choice. Keep the conversation above it, without a duplicate.
                 screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
         text,footer,thinking = parse_screen(screen,cursor)
-        if not mode and self.incomplete_repaint(text):
-            return False
+        # The spinner can be the only change on a redraw. Sample the live
+        # session on its leading edge so the pill, Stop and queue agree even
+        # before the next periodic poll. Never infer work over a menu.
+        if (not mode and self.brand.provider=='claude' and self.session.state=='unknown'
+                and (thinking or any(interrupt_footer(l) for l in screen.rstrip().splitlines()[-5:]))
+                and self.session.update()):
+            GLib.idle_add(self.window.app.refresh)
         if thinking or self.session.state!='working':
             self.thinking_info = thinking
+        self.indicator()
+        if not mode and self.incomplete_repaint(text):
+            return False
         if footer!=getattr(self,'last_footer',None) or text!=getattr(self,'last_screen',None):
             # Serializing colors is costly. Only do it when the screen text changed.
             self.session.capture_colors()
@@ -1395,7 +1415,6 @@ class LiveView(Gtk.Box):
             text = self.reflow_prefix+flow('\n'.join(history.history[self.reflow_start:]+text.splitlines()))
         if text==self.last:
             return False
-        self.indicator()
         adj = self.scroll.get_vadjustment()
         follow = self.follow
         position = self.history.position if self.history.position is not None else adj.get_value()
@@ -1788,6 +1807,8 @@ class LiveView(Gtk.Box):
         family = ('sans-serif','monospace','serif')[self.session.read_family]
         size = self.session.read_size
         self.meta_tag.props.scale = max(10,round(size*.86))/size
+        self.heading_tag.props.scale = round(size*1.07)/size
+        self.code_tag.props.scale = round(size*.95)/size
         self.editor_scroll.set_min_content_height(max(44,size*2+18))
         self.size_label.set_text(f'{self.session.read_size} px')
         self.font.load_from_string(f'textview {{font-family: {family}; font-size: {self.session.read_size}px;}}')

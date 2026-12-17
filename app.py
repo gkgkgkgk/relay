@@ -29,7 +29,7 @@ from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.16.0'
+VERSION = '0.17.0'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -56,6 +56,7 @@ def label(title, style='', **kwargs):
 def button(title, callback, icon=None, style='flat'):
     b = Gtk.Button(tooltip_text=title, focus_on_click=False)
     if icon:
+        fx.icon_control(b)
         asset = ROOT/'icons'/(icon+'.svg')
         if asset.exists():
             b.set_child(Gtk.Image.new_from_file(str(asset)))
@@ -142,7 +143,8 @@ class Session:
         t.set_scrollback_lines(50000)
         t.set_allow_hyperlink(True)
         t.set_audible_bell(False)
-        t.set_font(Pango.FontDescription.from_string('Monospace 11'))
+        self.zoom_terminal('0')
+        self.dpi_handler = t.get_settings().connect('notify::gtk-xft-dpi',self.dpi_changed)
         t.set_cell_height_scale(1.12)
         palette = ('22272f f3868b 85d2ab e9c38d 86acf4 c3a3f5 7dcad3 d6dce5 '
                    '677382 ff999e a1e3bd f9d49a a4c6ff d2b9ff 93e2eb f5f7fc')
@@ -156,6 +158,18 @@ class Session:
         click.connect('released', self.link)
         t.add_controller(click)
         self.spawn()
+
+    def dpi_changed(self,*_):
+        term = self.term
+        # Fractional pixel sizes (11pt = 14.67px at 96dpi) can lose the
+        # first scanline of a glyph on VTE repaints, even with full hinting.
+        dpi = term.get_settings().get_property('gtk-xft-dpi')/1024
+        pixels = round(11*(dpi if dpi>0 else 96)/72*self.zoom_step/10)
+        term.set_font(Pango.FontDescription.from_string(f'Monospace {pixels}px'))
+
+    def zoom_terminal(self,key):
+        self.zoom_step = 10 if key=='0' else min(30,max(5,self.zoom_step+(-1 if key=='minus' else 1)))
+        self.dpi_changed()
 
     def agent_active(self):
         if not self.pid or not self.brand or self not in self.window.sessions:
@@ -495,7 +509,7 @@ class Project(Gtk.ApplicationWindow):
         self.set_titlebar(header)
         header.pack_start(button('Sidebar  Ctrl Shift B', self.sidebar, 'sidebar-show'))
         title = box(spacing=8, tooltip_text=str(path))
-        self.color_button = button('Change project color',self.choose_color)
+        self.color_button = fx.icon_control(button('Change project color',self.choose_color),compact=True)
         self.color_button.add_css_class('project-color')
         self.apply_color()
         title.append(self.color_button)
@@ -503,7 +517,7 @@ class Project(Gtk.ApplicationWindow):
         header.set_title_widget(title)
         header.pack_end(button('Keyboard shortcuts  Ctrl Shift H', self.help, 'keyboard'))
         header.pack_end(button('Usage across harnesses  Ctrl Shift U', self.usage, 'usage'))
-        self.alerts = button('Attention  Ctrl Shift A', self.attention)
+        self.alerts = fx.icon_control(button('Attention  Ctrl Shift A', self.attention))
         bell = Gtk.Overlay(child=Gtk.Image.new_from_file(str(ROOT/'icons/bell.svg')))
         self.alert_count = Gtk.Label(halign=Gtk.Align.END,valign=Gtk.Align.START,visible=False,can_target=False)
         self.alert_count.add_css_class('count')
@@ -514,16 +528,10 @@ class Project(Gtk.ApplicationWindow):
         history_button = button('Chats · resume or hand off  Ctrl Shift L', self.history, 'chats')
         header.pack_start(history_button)
         body = box()
-        # Light sits under the glass. Everything else is layered above it.
-        self.aurora = fx.Aurora()
-        stage = Gtk.Overlay(child=self.aurora)
-        stage.add_overlay(body)
-        stage.set_measure_overlay(body,True)
+        self.overlay = Gtk.Overlay(child=body)
         edge = box(valign=Gtk.Align.START,height_request=1,can_target=False)
         edge.add_css_class('edge')
-        stage.add_overlay(edge)
-        self.apply_color()
-        self.overlay = Gtk.Overlay(child=stage)
+        self.overlay.add_overlay(edge)
         self.set_child(self.overlay)
         self.reader = None
         self.composer = None
@@ -551,7 +559,7 @@ class Project(Gtk.ApplicationWindow):
         plus = button('Open project  Ctrl Shift O',self.open_project,'plus')
         plus.get_child().set_pixel_size(16)
         plus.add_css_class('plus')
-        plus.set_valign(Gtk.Align.CENTER)
+        plus.add_css_class('compact')
         heading.append(plus)
         self.side.append(heading)
         self.tree = box(True, spacing=2)
@@ -599,31 +607,28 @@ class Project(Gtk.ApplicationWindow):
         self.connect('realize',lambda *_: self.add_css_class('lowfx') if fx.software(self) else None)
 
     def apply_color(self):
-        self.color_button.set_child(dot(self.accent))
+        self.color_button.set_child(fx.project_mark(self.accent))
         scope,c = '.'+self.scope,self.accent
         self.tint.load_from_string(f"""
-            window{scope} {{background-color: alpha(mix(#0c0c0c,{c},0.043),0.67);}}
-            {scope} .side {{border-color: alpha({c},.24);
-                box-shadow: inset 0 1px alpha(white,.06), 0 0 24px alpha({c},.07);}}
-            {scope} .strip {{border-color: alpha({c},.2);}}
-            {scope} .edge {{background-image: linear-gradient(90deg, transparent, alpha({c},.55) 30%, alpha(mix({c},white,.5),.8) 50%, alpha({c},.55) 70%, transparent);}}
-            {scope} button.plus:hover {{box-shadow: 0 0 14px alpha({c},.55), inset 0 0 0 1px alpha({c},.7); color: white;}}
-            {scope} .tab.selected {{box-shadow: inset 0 -2px alpha({c},.85), 0 6px 18px alpha({c},.12);}}
-            {scope} .current, {scope} .tab.selected, {scope} list row:selected {{
-                background-color: alpha({c},.16); border-color: alpha({c},.3);
-                box-shadow: inset 2px 0 alpha({c},.83);
+            window{scope} {{
+                background-color: rgba(15,15,16,.70);
+                background-image: linear-gradient(140deg, alpha({c},.09), alpha({c},.025) 25%, transparent 49%);
             }}
+            {scope} .side, {scope} .strip {{border-color: alpha(mix({c},white,.5),.15);}}
+            {scope} .edge {{background-image: linear-gradient(90deg, alpha({c},.94), alpha({c},.35) 23%, transparent 65%);}}
+            {scope} button.plus:hover {{box-shadow: 0 0 14px alpha({c},.55), inset 0 0 0 1px alpha({c},.7); color: white;}}
+            {scope} .current, {scope} .tab.selected, {scope} list row:selected {{
+                background-color: alpha(mix({c},white,.32),.09); border-color: alpha({c},.18);
+                box-shadow: inset 3px 0 alpha({c},.96);
+            }}
+            {scope} .tab.selected {{box-shadow: inset 0 -2px alpha({c},.96);}}
             {scope} .caption, {scope} .eyebrow, {scope} .mode-active {{
-                color: mix({c},white,.22);
+                color: mix({c},white,.48);
             }}
             {scope} .side button:hover, {scope} headerbar button:hover {{background-color: alpha({c},.12);}}
             {scope} .palette entry:focus-within {{outline-color: alpha({c},.68);}}
             {scope} .live .prompt {{caret-color: {c};}}
         """)
-        if not hasattr(self,'aurora'):
-            return
-        brand = self.active.brand if getattr(self,'active',None) else None
-        self.aurora.set_colors(self.accent,brand.accent if brand else self.accent)
 
     def choose_color(self,parent=None):
         dialog = Gtk.ColorDialog(title='Project color',with_alpha=False)
@@ -661,7 +666,6 @@ class Project(Gtk.ApplicationWindow):
             if self.active and self.active.unread:
                 self.active.unread = False
                 GLib.idle_add(lambda: self.app.refresh() or False)
-            self.aurora.wake()
         elif self.app.alt_held:
             self.app.show_ids()
 
@@ -878,8 +882,7 @@ class Project(Gtk.ApplicationWindow):
             delta = -1 if shift or k=='Page_Up' else 1
             self.select(self.sessions[(self.sessions.index(self.active)+delta)%len(self.sessions)])
         elif k in ('plus','equal','minus','0'):
-            t = self.active.term
-            t.set_font_scale(1 if k=='0' else min(3,max(.5,t.get_font_scale()+(-.1 if k=='minus' else .1))))
+            self.active.zoom_terminal(k)
         else:
             return False
         return True
@@ -918,7 +921,6 @@ class Project(Gtk.ApplicationWindow):
         self.active = s
         s.unread = False
         self.stack.set_visible_child(s.view)
-        self.apply_color()
         s.view.add_css_class('pane-enter')
         GLib.timeout_add(260,lambda: s.view.remove_css_class('pane-enter') or False)
         if not self.is_active() or not self.get_visible():
@@ -931,6 +933,7 @@ class Project(Gtk.ApplicationWindow):
             self.dismiss_layers()
         i = self.sessions.index(s)
         self.sessions.remove(s)
+        s.term.get_settings().disconnect(s.dpi_handler)
         s.stop()
         self.stack.remove(s.view)
         if not self.sessions:
@@ -1014,7 +1017,7 @@ class Project(Gtk.ApplicationWindow):
     def group(self,w):
         group = box(spacing=1)
         group.add_css_class('project-row')
-        edit = button('Change color · '+w.name,lambda:w.choose_color(self))
+        edit = fx.icon_control(button('Change color · '+w.name,lambda:w.choose_color(self)),compact=True)
         edit.add_css_class('project-color')
         group.append(edit)
         group.edit = edit
@@ -1232,7 +1235,7 @@ class Project(Gtk.ApplicationWindow):
         rows = []
         for w in self.app.projects.values():
             group = self.cached(('group',w),lambda w=w:self.group(w))
-            group.edit.set_child(dot(w.accent))
+            group.edit.set_child(fx.project_mark(w.accent))
             row = box(spacing=9)
             row.append(label(w.name,'title',hexpand=True,max_width_chars=18))
             if w is not self and any(s.unread for s in w.sessions):
@@ -1244,7 +1247,9 @@ class Project(Gtk.ApplicationWindow):
                 wrap = self.cached(('row',s),lambda s=s:self.session_row(s))
                 b = wrap.target
                 b.set_child(s.row())
-                b.set_tooltip_text(f'{s.title} · {s.state}')
+                # Plain shells already show their title and state. A redundant
+                # hover tooltip can float over a preview opened by keyboard.
+                b.set_tooltip_text(f'{s.title} · {s.state}' if s.brand or s.alias else None)
                 self.liquify(wrap,s)
                 if s is self.active:
                     b.add_css_class('current')
@@ -1255,8 +1260,6 @@ class Project(Gtk.ApplicationWindow):
                     card.set_margin_start(14)
                     rows.append(card)
         self.arrange(self.tree,rows,('group','row'))
-        busy = self.active is not None and self.active.state=='working'
-        self.aurora.set_busy(busy)
         if self.composer and self.active.brand!=self.composer.brand:
             self.dismiss_compose()
         elif self.composer and (self.active.state=='approval' or self.active.direct):
@@ -1840,7 +1843,7 @@ class Project(Gtk.ApplicationWindow):
             self.dismiss_actions()
         if self.switch_results is not None:
             self.dismiss_switch()
-        # Keep the initiating Wayland surface focused throughout activation.
+        # Keep the initiating window focused throughout activation.
         self.shade = shade = box(True)
         shade.add_css_class('shade')
         # Attention grows to fit its approval cards, so the options never hide below a fold.
@@ -1905,7 +1908,7 @@ class Project(Gtk.ApplicationWindow):
                     continue
                 if not attention:
                     line = box(spacing=10)
-                    line.append(dot(w.accent))
+                    line.append(fx.project_mark(w.accent))
                     line.append(label(w.name,'title',max_width_chars=22))
                     line.append(label(str(w.path.parent),'small',hexpand=True,max_width_chars=25))
                     line.append(label(str(len(matches))+' tab'+('s' if len(matches)!=1 else ''),'small'))
@@ -1918,7 +1921,7 @@ class Project(Gtk.ApplicationWindow):
                     line = s.row(True)
                     if attention:
                         line.prepend(label(w.name,'title',max_width_chars=16))
-                        line.prepend(dot(w.accent))
+                        line.prepend(fx.project_mark(w.accent))
                         menu = approvals.parse(s.term.get_text_format(Vte.Format.TEXT) or '') if s.state=='approval' and s.brand and s.pid else None
                         if card := self.approval_card(s,menu=menu):
                             stacked = box(True,spacing=8)
@@ -2086,7 +2089,7 @@ class Project(Gtk.ApplicationWindow):
             head.append(button('Actions   Ctrl ↵',self.response_actions))
         if brand:
             head.append(button('Compose',self.compose))
-        head.append(button('Close',self.dismiss_reader))
+        head.append(button('Close preview',self.dismiss_reader,'window-close'))
         pane.append(head)
         self.read_scroll = Gtk.ScrolledWindow(child=child,vexpand=True,focusable=True,
                                               hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -2387,6 +2390,8 @@ class Project(Gtk.ApplicationWindow):
             v = current()
             if v:
                 v.sending = False
+                if sent and brand.provider=='claude':
+                    v.sent_until = GLib.get_monotonic_time()+750000
                 v.attachments.set_sensitive(True)
                 v.editor.set_editable(True)
                 v.render_queue()
@@ -2525,14 +2530,15 @@ class Project(Gtk.ApplicationWindow):
             top = box(spacing=6)
             top.append(label(m.label,'usage-stat',hexpand=True))
             pct = max(0.,min(100.,m.percent))
-            top.append(label(f'{pct:.0f}%','usage-number'))
+            used,left = m.percent_labels()
+            top.append(label(used,'usage-number'))
             wrap.append(top)
-            track = Gtk.ProgressBar(fraction=pct/100)
+            track = Gtk.ProgressBar(fraction=pct/100,tooltip_text=f'{m.label} · {used} · {left}')
+            track.update_property([Gtk.AccessibleProperty.LABEL],[f'{m.label} quota used'])
             track.add_css_class('usage-track')
             track.add_css_class(m.severity if m.severity!='normal' else provider)
             wrap.append(track)
-            if m.reset_text:
-                wrap.append(note(m.reset_text))
+            wrap.append(note(' · '.join(filter(None,(left,m.reset_text)))))
             return wrap
 
         def render(items):
@@ -2637,12 +2643,13 @@ class Relay(Gtk.Application):
         Gtk.Application.do_startup(self)
         settings = Gtk.Settings.get_default()
         settings.set_property('gtk-interface-color-scheme', Gtk.InterfaceColorScheme.DARK)
-        # Whole-pixel cap heights keep the top strokes of small monospace
-        # glyphs intact. These settings are local to this GTK application.
+        # Keep the grid pixel-aligned, but don't snap glyph outlines past
+        # their ink bounds. With hintfull even a 15px T can lose its top
+        # stroke when the run contains no taller letters.
         settings.set_property('gtk-font-rendering',Gtk.FontRendering.MANUAL)
         settings.set_property('gtk-hint-font-metrics',True)
-        settings.set_property('gtk-xft-hinting',1)
-        settings.set_property('gtk-xft-hintstyle','hintfull')
+        settings.set_property('gtk-xft-hinting',0)
+        settings.set_property('gtk-xft-hintstyle','hintnone')
         css = Gtk.CssProvider()
         css.load_from_path(str(ROOT/'style.css'))
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,

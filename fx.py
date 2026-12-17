@@ -1,4 +1,4 @@
-"""Motion and light: harness loaders, the aurora backdrop, clip-free slides and unread marks.
+"""Motion and light: harness loaders, project marks, clip-free slides and unread marks.
 
 Nothing here reads terminal content. Every animation follows the frame clock and
 stops when GTK animations are disabled or the widget is unmapped.
@@ -12,6 +12,21 @@ gi.require_version('Graphene', '1.0')
 gi.require_foreign("cairo")
 import cairo
 from gi.repository import Gtk, Gdk, Gsk, GLib, Graphene
+
+
+def icon_control(button, compact=False):
+    """Keep icon-only actions square even inside tall rows and multiline drafts."""
+    button.add_css_class('flat')
+    button.add_css_class('icon-control')
+    if compact:
+        button.add_css_class('compact')
+    if button.get_valign()==Gtk.Align.FILL:
+        button.set_valign(Gtk.Align.CENTER)
+    if button.get_halign()==Gtk.Align.FILL:
+        button.set_halign(Gtk.Align.CENTER)
+    if button.get_tooltip_text():
+        button.update_property([Gtk.AccessibleProperty.LABEL],[button.get_tooltip_text()])
+    return button
 
 
 def rgba(hexcode, alpha=1.0):
@@ -155,81 +170,25 @@ class Loader(Gtk.Widget):
         self.paint(cr, s, t, False)
 
 
-class Aurora(Gtk.Widget):
-    """Soft colored light drifting behind the glass. Brightens while an agent works."""
-    __gtype_name__ = 'RelayAurora'
-
-    def __init__(self, **kwargs):
-        super().__init__(hexpand=True, vexpand=True, can_target=False, **kwargs)
-        self.base = rgb('#8f9bb0')
-        self.accent = rgb('#8f9bb0')
-        self.energy = 0.0
-        self.target = 0.0
-        self.t = 0.0
-        self.last = 0
-        self.timer = None
-        self.connect('map', lambda *_: self.wake())
-        self.connect('unmap', lambda *_: self.sleep())
-
-    def set_colors(self, base, accent):
-        self.base, self.accent = rgb(base), rgb(accent)
-        self.queue_draw()
-
-    def set_busy(self, busy):
-        self.target = 1.0 if busy else 0.0
-        self.wake()
-
-    def wake(self):
-        # The software renderer cannot afford full-window gradients every frame.
-        # Work gently brightens the backdrop. When it ends, let the light settle.
-        # Low priority, so terminal input is never starved by a redraw.
-        settled = self.target == 0 and self.energy < .01
-        if (self.timer is None and self.get_mapped() and animations(self)
-                and not software(self) and not settled):
-            self.last = GLib.get_monotonic_time()
-            self.timer = GLib.timeout_add(33, self.step, priority=GLib.PRIORITY_LOW)
-
-    def sleep(self):
-        if self.timer is not None:
-            GLib.source_remove(self.timer)
-            self.timer = None
-
-    def step(self):
-        now = GLib.get_monotonic_time()
-        dt = min(.1, (now - self.last) / 1e6)
-        self.last = now
-        self.energy += (self.target - self.energy) * min(1, dt * 2.2)
-        # Light drifts slowly at rest and moves with more energy while working.
-        self.t += dt * (.12 + .55 * self.energy)
-        self.queue_draw()
-        if self.energy < .01 and self.target == 0:
-            self.energy = 0.0
-            self.timer = None
-            return False
-        return True
-
-    def do_snapshot(self, snapshot):
-        w, h = self.get_width(), self.get_height()
-        if w <= 0 or h <= 0:
-            return
-        t = self.t
-        e = self.energy
-        blobs = (
-            (self.base, .18 + .12 * math.sin(t * .7), .05 + .06 * math.cos(t * .5), .62, .10 + .05 * e),
-            (self.accent, .82 + .1 * math.cos(t * .6), .96 + .04 * math.sin(t * .8), .70, .07 + .13 * e),
-            (mix(self.base, self.accent, .5), .55 + .25 * math.sin(t * .42 + 2), .45 + .2 * math.cos(t * .37),
-             .45, .03 + .07 * e),
-        )
-        for color, x, y, radius, alpha in blobs:
-            r = max(w, h) * radius
-            stops = []
-            for offset, a in ((0, alpha), (.45, alpha * .45), (1, 0)):
-                s = Gsk.ColorStop()
-                s.offset = offset
-                s.color = Gdk.RGBA(red=color[0], green=color[1], blue=color[2], alpha=a)
-                stops.append(s)
-            center = point(x * w, y * h)
-            snapshot.append_radial_gradient(rect(0, 0, w, h), center, r, r * .8, 0, 1, stops)
+def project_mark(accent):
+    """A block cursor with a two-step dither trail, distinct from status dots."""
+    mark = Gtk.DrawingArea(content_width=16,content_height=16,
+                           valign=Gtk.Align.CENTER,halign=Gtk.Align.CENTER)
+    color = rgb(accent)
+    def draw(area,cr,w,h):
+        cr.translate((w-16)//2,(h-16)//2)
+        cr.set_source_rgba(*color,1)
+        cr.rectangle(9,2,6,12)
+        cr.fill()
+        for i in range(4):
+            cr.set_source_rgba(*color,.78)
+            cr.rectangle(5,2+i*3,2,2)
+            cr.fill()
+            cr.set_source_rgba(*color,.48)
+            cr.rectangle(1,3+i*3,2,2)
+            cr.fill()
+    mark.set_draw_func(draw)
+    return mark
 
 
 def ease_out(p):

@@ -14,6 +14,39 @@ assert infer('Esc to interrupt')=='working'
 app = Relay()
 app.set_application_id('dev.relay.Smoke.p'+str(os.getpid()))
 passed = False
+
+def check_glyphs(w):
+    # A text-buffer assertion can't detect a lost top stroke. Paint the same
+    # glyphs over multiple frames, then compare their actual ink on screen.
+    from gi.repository import GdkPixbuf
+    t = w.active.term
+    t.feed(b'\x1b[2J\x1b[H\x1b[?25l')
+    yield 100
+    for _ in range(4):
+        t.feed(b'TTTTTTTT\r\n'*3+b'TTTTTTTT        AGENTS.md\r\n'*2)
+        yield 75
+    dest = str(Path(test_state.name)/'strokes.png')
+    subprocess.run([os.environ['SHOT'],'-window','root',dest],check=True)
+    image = GdkPixbuf.Pixbuf.new_from_file(dest)
+    stride,channels = image.get_rowstride(),image.get_n_channels()
+    data = image.get_pixels()
+    x,y = map(round,t.translate_coordinates(w,0,0))
+    runs = []
+    current = []
+    for row in range(y,y+20*t.get_char_height()):
+        start = stride*row+x*channels
+        ink = sum(r>115 for r in data[start:start+channels*(8*t.get_char_width()+24):channels])
+        if ink:
+            current.append(ink)
+        elif current:
+            runs.append(current)
+            current = []
+    samples = [r for r in runs if len(r)>4]
+    assert len(samples)==20, (x,y,samples)
+    assert len(set(map(len,samples)))==1 and all(r[0]>2*r[len(r)//2] for r in samples), (
+        'clipped T crossbars',[(len(r),r[0]) for r in samples])
+    t.feed(b'\x1b[2J\x1b[H\x1b[?25h')
+
 def steps():
     global passed
     w = app.projects[Path.cwd()]
@@ -35,6 +68,8 @@ def steps():
         yield 140
         assert a.glide.progress>=1
         a.term.feed_child(b'\x15')
+    if os.environ.get('SHOT'):
+        yield from check_glyphs(w)
     for _ in range(3):
         w.sidebar()
         yield 300
@@ -235,9 +270,14 @@ sleep 10
             if provider=='claude':
                 # A transient missing spinner should neither unpin the pill
                 # nor flag completion. An actual end-of-turn row wins at once.
-                with patch.object(src.term,'get_text_format',return_value='✳ Thinking… (12s)\n❯ ') as grid:
-                    src.update()
+                with patch.object(src.term,'get_text_format',return_value='* Proofing…\n❯ ') as grid:
+                    # A contents-changed redraw precedes the 750ms status poll.
+                    view.refresh()
+                    assert view.pill.shown and view.pill_words=='Proofing'
                     assert src.state=='working'
+                    grid.return_value='✳ Proofing… (12s)\n❯ '
+                    view.refresh()
+                    assert '12s' in view.pill_meta.get_text() and 'Proofing' not in view.last
                     grid.return_value='\n❯ '
                     src.update()
                     assert src.state=='working'
@@ -482,6 +522,9 @@ sleep 10
                 provider,adj.get_value(),adj.get_page_size(),adj.get_upper(),view.follow)
             assert not view.status.get_text()
             assert view.stop_btn.get_visible(),'stop button hidden while working'
+            for widget in (w.alerts,w.color_button,view.insert,view.mic,view.stop_btn):
+                assert widget.get_width()==widget.get_height()>=22, (
+                    widget.get_tooltip_text(),widget.get_width(),widget.get_height())
             assert w.cache[('row',src)].liquid.active,'working row has no liquid'
             if provider=='claude':
                 with patch.object(w,'visible_text',return_value='Answer\n✽ Fermenting… (21s · 1.2k tokens)\n❯ '):

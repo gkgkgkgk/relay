@@ -12,6 +12,12 @@ import usage
 
 
 class UsageAndResumeTest(unittest.TestCase):
+    def test_meter_reports_both_directions(self):
+        for pct,used,left in [(0,'0%','100%'),(.3,'<1%','>99%'),(32.8,'33%','67%'),
+                              (99.8,'>99%','<1%'),(100,'100%','0%')]:
+            self.assertEqual(usage.Meter('session',pct).percent_labels(),
+                             (used+' used',left+' left'))
+
     def test_usage_collects_all_harnesses(self):
         now = 1_800_000_000.0
         with tempfile.TemporaryDirectory() as tmp:

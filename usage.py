@@ -22,6 +22,15 @@ class Meter:
     reset_text: str = ''
     severity: str = 'normal'  # normal | warn | crit
 
+    def percent_labels(self):
+        # Avoid implying a reset or exhaustion just because a value rounded.
+        if 0 < self.percent < 1:
+            return '<1% used', '>99% left'
+        if 99 < self.percent < 100:
+            return '>99% used', '<1% left'
+        used = round(max(0.,min(100.,self.percent)))
+        return f'{used}% used', f'{100-used}% left'
+
 
 @dataclass
 class HarnessUsage:
@@ -125,7 +134,7 @@ def read_claude(home=None, now=None):
                     val = seven.get('utilization')
                 if val is not None:
                     pct = float(val)
-                    usage.meters.append(Meter('7-day weekly', pct, format_reset(_parse_iso(seven.get('resets_at')), now), _severity(pct)))
+                    usage.meters.append(Meter('7-day window', pct, format_reset(_parse_iso(seven.get('resets_at')), now), _severity(pct)))
             extra = util.get('extra_usage')
             if isinstance(extra, dict) and extra.get('is_enabled'):
                 used = extra.get('used_credits') or 0

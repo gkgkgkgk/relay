@@ -5,12 +5,12 @@ window {
   color: #e8e8e8;
   font-size: 13px;
 }
-window.project { background-color: rgba(12,12,12,.67); }
+
 headerbar {
   background: transparent;
   border: none;
   box-shadow: none;
-  min-height: 44px;
+  min-height: 40px;
   padding: 0 8px;
 }
 button.flat {
@@ -26,6 +26,15 @@ button.flat {
 button.flat:hover, list row:hover { background-color: rgba(222,222,222,.1); color: white; }
 button.flat:active { background-color: rgba(193,193,193,.22); }
 button.flat:disabled { color: rgba(189,189,189,.4); }
+/* One geometry for icon actions in the title bar, composer and overlays. */
+button.flat.icon-control {
+  margin: 0; min-width: 30px; min-height: 30px; padding: 0; border-radius: 50%;
+  transition: transform 160ms ease, background-color 150ms ease, border-color 150ms ease, box-shadow 180ms ease;
+}
+button.flat.icon-control.compact { min-width: 22px; min-height: 22px; }
+button.icon-control:focus-visible { outline: 2px solid rgba(235,238,244,.8); outline-offset: 1px; }
+button.icon-control:disabled { opacity: .45; }
+button.icon-control:active { transform: scale(.94); }
 .side,.palette {
   border-radius: 15px;
   border: 1px solid rgba(222,222,222,.13);
@@ -116,8 +125,6 @@ textview text { background: #212121; color: #e0e0e0; }
 .live .prompt, .live .prompt text { color: #fafafa; }
 .live .prompt-line { padding: 1px 2px; }
 .live .draft .small { color: #adadad; }
-.live .draft button { min-height: 15px; font-size: 12px; }
-.live .draft button:disabled { opacity: .45; }
 .live:drop(active) { box-shadow: inset 0 0 0 2px rgba(255,255,255,.4); }
 .live-claude .signature, .badge.claude { color: #f0a77c; }
 .live-codex .signature, .badge.codex { color: #a5dccc; }
@@ -142,23 +149,18 @@ textview text { background: #212121; color: #e0e0e0; }
 .badge.run,.badge.preview { background: rgba(255,255,255,.06); }
 
 .appearance { padding: 10px; min-width: 190px; }
-button.project-color { padding: 0 4px; min-width: 16px; }
 .reply-heading { margin: 12px 10px 4px; font-size: 12px; color: #bbbbbb; font-weight: 600; }
-.live .draft button.attachment-remove { min-width: 18px; min-height: 18px; padding: 0; border-radius: 50%; background: rgba(26,26,26,.9); color: #fff; }
-.live .agent-footer { color: #aaaeb4; font-size: 11px; padding: 3px 5px 1px; }
+.live .draft button.attachment-remove { background: rgba(26,26,26,.9); color: #fff; }
 .live .agent-panel { padding: 9px 12px; border-radius: 10px; background-color: rgba(255,255,255,.055); }
 .live .agent-panel label { font-size: 13px; }
 
 /* ── 0.12: light, motion and touch ─────────────────────────────── */
-headerbar { min-height: 40px; }
-headerbar button.flat { border-radius: 10px; }
-.edge { min-height: 1px; opacity: .55; }
+.edge { min-height: 1px; opacity: .82; }
+button.icon-control.plus { margin-right: 4px; }
 .side .caption { margin: 8px 6px 8px 9px; }
-.version { font-size: 9.5px; color: rgba(200,200,200,.32); letter-spacing: .6px; margin: 4px 9px 2px; }
+.version { font-size: 10px; color: rgba(200,200,200,.72); letter-spacing: .6px; margin: 4px 9px 2px; }
 
 button.plus {
-  min-width: 24px; min-height: 24px; padding: 0; margin-right: 4px;
-  border-radius: 50%;
   transform-origin: center;
   background-image: radial-gradient(circle at 35% 30%, rgba(255,255,255,.2), rgba(255,255,255,.05) 70%);
   border: 1px solid rgba(255,255,255,.16);
@@ -217,16 +219,15 @@ box.unread { min-width: 7px; min-height: 7px; border-radius: 50%; margin: 0 2px;
   border: 1px solid rgba(255,255,255,.11);
 }
 .live .thinking .shimmer { font-family: monospace; font-size: 13px; font-weight: 600; letter-spacing: .3px; }
-.live .thinking .pill-meta { font-family: monospace; font-size: 11px; color: rgba(190,192,198,.55); }
+.live .thinking .pill-meta { font-family: monospace; font-size: 11px; color: #a8acb5; }
 .live-claude .thinking { border-color: rgba(240,167,124,.22); }
 .live-codex .thinking { border-color: rgba(165,220,204,.22); }
 .live-agy .thinking { border-color: rgba(171,189,255,.24); }
 
-button.mic { min-width: 28px; min-height: 28px; padding: 0; border-radius: 50%; color: #bdbdbd; }
+button.mic { color: #bdbdbd; }
 button.mic:hover { color: white; }
-button.mic.recording { background-color: rgba(255,96,96,.85); color: white; }
+button.mic.recording { background-color: rgba(255,96,96,.2); border-color: rgba(255,134,140,.55); }
 button.send-btn {
-  min-width: 28px; min-height: 28px; padding: 0; border-radius: 50%;
   background-color: rgba(255,255,255,.12);
   border: 1px solid rgba(255,255,255,.18);
   transition: transform 180ms cubic-bezier(.34,1.56,.64,1), background-color 150ms ease, box-shadow 200ms ease, opacity 150ms ease;
@@ -238,7 +239,6 @@ button.send-btn:disabled { opacity: .35; background-color: rgba(255,255,255,.05)
 .live-codex button.send-btn:not(:disabled) { background-color: rgba(165,220,204,.26); border-color: rgba(165,220,204,.55); }
 .live-agy button.send-btn:not(:disabled) { background-color: rgba(171,189,255,.28); border-color: rgba(171,189,255,.55); }
 button.stop-btn {
-  min-width: 28px; min-height: 28px; padding: 0; border-radius: 50%;
   background-color: rgba(255,116,122,.22);
   border: 1px solid rgba(255,134,140,.52);
   transition: transform 180ms cubic-bezier(.34,1.56,.64,1), background-color 150ms ease, box-shadow 200ms ease;
@@ -247,12 +247,11 @@ button.stop-btn:hover { background-color: rgba(255,116,122,.36); box-shadow: 0 0
 button.stop-btn:active { transform: scale(.93); }
 
 /* Meta text reads as meta: smaller and dimmer than the conversation. */
-.live .agent-footer { font-family: sans-serif; font-size: 10.5px; color: rgba(170,174,180,.62); padding: 4px 6px 0; }
+.live .agent-footer { font-family: sans-serif; font-size: 11px; color: #a4a8af; padding: 4px 6px 0; }
 
 /* Thread first, harness second. */
 .thread { font-weight: 550; }
-.harness { font-size: 9.5px; color: rgba(185,188,194,.6); letter-spacing: .2px; }
-.tab .harness { font-size: 9px; }
+.harness { font-size: 10px; color: #a6a9b0; letter-spacing: .2px; }
 
 /* Working tabs glow and breathe in their harness color without clipping container bounds. */
 @keyframes work-claude { from { box-shadow: 0 0 0 1px rgba(240,167,124,.32), 0 0 5px rgba(255,138,92,.16); } to { box-shadow: 0 0 0 1px rgba(255,207,138,.62), 0 0 6px rgba(255,138,92,.36); } }
@@ -285,8 +284,8 @@ window.lowfx * { animation: none; }
 .approval-question { font-weight: 600; color: #ffd9ad; }
 .approval.compact .approval-question { font-size: 11px; }
 .approval-context { font-family: monospace; font-size: 11px; color: rgba(220,222,226,.72); }
-button.choice { padding: 3px 10px; min-height: 22px; border-radius: 8px; font-size: 12px;
-  border: 1px solid rgba(255,255,255,.14); background-color: rgba(255,255,255,.06);
+button.choice { padding: 3px 10px; min-height: 22px; border-radius: 9px; font-size: 12px;
+  border: 1px solid rgba(255,255,255,.14); background: rgba(255,255,255,.045); box-shadow: none;
   transition: background-color 160ms ease, box-shadow 200ms ease, transform 160ms cubic-bezier(.34,1.56,.64,1); }
 .approval.compact button.choice { padding: 1px 7px; min-height: 19px; font-size: 11px; }
 button.choice:hover { transform: translateY(-1px); }
@@ -299,11 +298,10 @@ button.choice.deny { color: #ffc1c4; border-color: rgba(255,134,140,.35); }
 button.choice.deny:hover { background-color: rgba(255,134,140,.18); }
 
 /* Header icons: the bell carries a count and rings while something waits. */
-headerbar button.flat { min-width: 30px; padding: 3px 7px; }
 .count {
-  min-width: 13px; min-height: 13px; padding: 0 3px; margin: -6px -8px 0 0;
+  min-width: 14px; min-height: 14px; padding: 0; margin: -2px -2px 0 0;
   border-radius: 999px; font-size: 9px; font-weight: 800; color: #1a1206;
-  background-color: #ffbe77; box-shadow: 0 0 10px rgba(255,190,119,.7);
+  background-color: #ffbe77; box-shadow: 0 0 0 1px rgba(16,16,16,.8);
 }
 @keyframes ring {
   0%, 70%, 100% { transform: rotate(0); }
@@ -325,7 +323,7 @@ headerbar button.flat { min-width: 30px; padding: 3px 7px; }
   padding: 7px 10px; border-radius: 8px; background-color: rgba(0,0,0,.25);
   font-size: 12px; color: rgba(230,232,236,.85);
 }
-.approval.full button.choice { padding: 6px 10px; min-height: 30px; border-radius: 9px; font-size: 13px; }
+.approval.full button.choice { padding: 6px 10px; min-height: 28px; font-size: 13px; }
 .approval.full button.choice:hover { transform: translateX(2px); }
 .approval.full button.choice .num {
   min-width: 18px; font-family: monospace; font-weight: 700; color: rgba(255,255,255,.45);
@@ -336,7 +334,7 @@ button.choice.approve.selected { background-color: rgba(117,214,172,.2); border-
 button.choice.always.selected { background-color: rgba(134,186,255,.2); border-color: rgba(134,186,255,.7); box-shadow: 0 0 16px rgba(134,186,255,.2); }
 button.choice.deny.selected { background-color: rgba(255,134,140,.2); border-color: rgba(255,134,140,.7); box-shadow: 0 0 16px rgba(255,134,140,.2); }
 button.choice.selected .num { color: white; }
-.hint, .live .hint { font-family: sans-serif; font-size: 10.5px; color: rgba(190,192,198,.55); margin: 0 4px; }
+.hint, .live .hint { font-family: sans-serif; font-size: 11px; color: #a8acb5; margin: 0 4px; }
 .live .agent-panel .agent-panel-label, .live .agent-panel label { font-family: monospace; }
 
 /* Queued messages waiting for the current turn to finish. */
@@ -349,13 +347,13 @@ button.choice.selected .num { color: white; }
   font-family: sans-serif;
 }
 .queue-badge {
-  font-size: 9.5px; font-weight: 700; letter-spacing: .5px;
+  font-size: 10px; font-weight: 700; letter-spacing: .5px;
   padding: 2px 6px; border-radius: 999px;
   background-color: rgba(255,255,255,.1); color: #d6dce5;
 }
 .queue-badge.paused { background-color: rgba(255,190,119,.18); color: #ffbe77; }
 .queue-preview { font-size: 12px; color: #e2e4e8; }
-button.queue-cancel { min-width: 20px; min-height: 20px; padding: 0 5px; border-radius: 50%; font-size: 12px; color: rgba(210,214,220,.7); }
+button.queue-cancel { color: rgba(210,214,220,.7); }
 button.queue-cancel:hover { background-color: rgba(255,134,140,.2); color: #ffc1c4; }
 
 /* Native slash command palette and multi-choice / form cards. */
@@ -374,7 +372,7 @@ button.queue-cancel:hover { background-color: rgba(255,134,140,.2); color: #ffc1
   font-family: monospace; font-size: 13px; color: #fafafa;
 }
 button.slash-item {
-  padding: 6px 10px; min-height: 28px; border-radius: 8px;
+  padding: 6px 10px; min-height: 28px; border-radius: 9px;
   border: 1px solid transparent; background: transparent;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
@@ -383,8 +381,8 @@ button.slash-item.selected { background-color: rgba(255,255,255,.12); border-col
 .live-claude button.slash-item.selected { background-color: rgba(240,167,124,.18); border-color: rgba(240,167,124,.45); }
 .live-codex button.slash-item.selected { background-color: rgba(165,220,204,.16); border-color: rgba(165,220,204,.45); }
 .live-agy button.slash-item.selected { background-color: rgba(171,189,255,.18); border-color: rgba(171,189,255,.45); }
-.slash-cmd { font-family: monospace; font-weight: 700; font-size: 12.5px; color: #f4f6fa; }
-.slash-desc { font-size: 11.5px; color: rgba(196,200,208,.75); }
+.slash-cmd { font-family: monospace; font-weight: 700; font-size: 13px; color: #f4f6fa; }
+.slash-desc { font-size: 12px; color: rgba(196,200,208,.75); }
 .approval.neutral {
   border-color: rgba(171,189,255,.32);
   background-image: linear-gradient(180deg, rgba(171,189,255,.10), rgba(171,189,255,.04));
