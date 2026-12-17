@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -eu
 root=$(dirname "$(realpath "$0")")
-if [[ ! -x "$root/runtime/bin/relay-python" || "$root/default.nix" -nt "$root/runtime" ]]; then
+if [[ -n "${RELAY_PYTHON:-}" ]] || ! command -v nix >/dev/null; then
+  interpreter=${RELAY_PYTHON:-python3}
+  if ! command -v "$interpreter" >/dev/null; then
+    echo "Relay needs Python 3 with GTK 4 and VTE, or Nix. See docs/guide.md." >&2
+    exit 1
+  fi
+  exec "$interpreter" "$root/src/relay/__main__.py" "$@"
+fi
+# Compare the output link itself. Its immutable store target has an epoch mtime.
+if [[ ! -x "$root/runtime/bin/relay-python" ]] ||
+   [[ "$(stat -c %Y "$root/default.nix")" -gt "$(stat -c %Y "$root/runtime")" ]]; then
   nix build --impure -f "$root/default.nix" -o "$root/runtime"
 fi
 exec "$root/runtime/bin/relay-python" "$root/src/relay/__main__.py" "$@"

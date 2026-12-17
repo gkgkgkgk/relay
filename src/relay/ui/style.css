@@ -440,3 +440,27 @@ button.slash-item.selected { background-color: rgba(255,255,255,.12); border-col
 .live .call-bar button.mute-btn { background-color: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.14); }
 .live .call-bar button.mute-btn:hover { background-color: rgba(255,255,255,.18); }
 .voice-warning { color: #ffbd7e; font-size: 11px; }
+
+/* A CLI's own screen (a slider, picker or status page), drawn as one of Relay's
+   cards. It shares the slash menu's glass so every CLI surface reads alike. */
+.cli-screen {
+  padding: 12px 14px 9px;
+  border-radius: 14px;
+  border: 1px solid rgba(255,255,255,.15);
+  background-image: linear-gradient(180deg, rgba(36,38,44,.95), rgba(26,28,33,.95));
+  box-shadow: 0 12px 34px rgba(0,0,0,.32), inset 0 1px rgba(255,255,255,.07);
+  margin: 4px 0 2px;
+}
+.cli-screen.full { margin: 2px 0 4px; }
+.cli-screen-title { font-family: sans-serif; font-size: 12px; font-weight: 700;
+  letter-spacing: .06em; color: #c9ccd3; margin: 0 4px 2px; }
+.cli-screen-body { font-family: monospace; font-size: 12.5px; color: #dde0e6; margin: 0 4px; }
+.cli-screen scrolledwindow, .cli-screen scrolledwindow > viewport { background: none; }
+
+/* Settings a CLI shows under a picker's options, like /model's effort level. */
+.picker-notes {
+  margin: 6px 4px 0 4px;
+  font-family: monospace;
+  font-size: 12px;
+  color: alpha(#dde0e6, 0.78);
+}

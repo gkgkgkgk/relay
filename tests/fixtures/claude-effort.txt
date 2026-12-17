@@ -1,0 +1,31 @@
+
+ ▐▛███▛█   Claude Code v2.1.345
+▝▜██████▀  Opus 5.5 with high effort · Claude Pro
+ ▝▝   ▝▝   ~/Code/Relay
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Effort
+
+                               Faster                             Smarter
+                               ────────────────────▲─────────────────────
+                               low     medium     high     xhigh      max
+                            ~1.5x the estimated cost of medium (the default)
+
+
+  ←/→ to adjust · s to use this session only · enter to save · esc to cancel

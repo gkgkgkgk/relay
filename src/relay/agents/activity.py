@@ -21,8 +21,9 @@ VOICE_KEYS = {
 _VOICE_END = re.compile(
     r'^[^\w>›❯]*(?:stopped voice chat|voice (?:chat|conversation|call) (?:ended|stopped|disconnected))\b',re.I)
 _AGY_CLOCK = re.compile(r'\blive\s+\d+:\d+(?::\d+)?\b',re.I)
-_AGY_KEYS = re.compile(r'\b(?:f6\s+(?:to\s+)?(?:un)?mute|esc\s+(?:to\s+)?hang\s*up)\b',re.I)
-_CODEX_KEYS = re.compile(r'\bf9\s+(?:to\s+)?(?:un)?mute\b',re.I)
+_KEY_GAP = r'(?:\s+|\s*[:·–—-]\s*|\]\s*)(?:to\s+)?'
+_AGY_KEYS = re.compile(rf'\b(?:f6{_KEY_GAP}(?:un)?mute|esc{_KEY_GAP}hang\s*up)\b',re.I)
+_CODEX_KEYS = re.compile(rf'\bf9{_KEY_GAP}(?:un)?mute\b',re.I)
 
 
 def voice_end(screen):
@@ -49,16 +50,15 @@ def voice_status(provider,screen):
     if provider=='agy':
         if not (_AGY_CLOCK.search(footer) and _AGY_KEYS.search(footer)):
             return None
-    elif not (re.search(r'\bvoice\s+[●◉○•]\s*(?:listen|muted|heard|connect|speaking|thinking|live|mic)',footer)
-              or _CODEX_KEYS.search(footer) and (start is not None or 'voice' in footer)
-              or start is not None and re.search(r'(?:^|\s)/voice stop$',footer)):
+    elif not ((_CODEX_KEYS.search(footer) or re.search(r'\bvoice\s+[●◉○•].*?/voice stop\b',footer))
+              and (start is not None or re.match(r'^voice\b',footer))):
         return None
     if re.search(r'\b(?:muted|unmute)\b',footer):
         return 'Muted'
     for word in ('connecting','speaking','thinking','listening','listen','heard'):
         if re.search(r'\b'+word+r'\b',footer):
             return 'Listening' if word=='listen' else word.capitalize()
-    return 'Mic on' if re.search(r'\bf[69]\s+(?:to\s+)?mute\b',footer) else 'Live'
+    return 'Mic on' if re.search(rf'\bf[69]{_KEY_GAP}mute\b',footer) else 'Live'
 
 
 @dataclass
@@ -74,6 +74,8 @@ class VoiceCall:
     last_clock: str | None = None
     stale: str | None = None
     missing: float | None = None
+    started_here: bool = False
+    controls_visible: bool = False
 
     @property
     def label(self):
@@ -86,6 +88,9 @@ class VoiceCall:
         self.warning = ''
         if action=='start':
             self.stale = None
+            self.started_here = True
+        if action=='end':
+            self.started_here = False
         if action=='mute':
             self.paused = automatic
 
@@ -107,6 +112,8 @@ class VoiceCall:
             self.stale = None
         if ended or not obscured:
             self.last_end = ended
+        # Stale display state can bridge a repaint, microphone permission cannot.
+        self.controls_visible = bool(live and not obscured)
         if live:
             self.last_clock = stamp
             if not self.state:
@@ -129,9 +136,12 @@ class VoiceCall:
                 if self.pending=='end' and not self.stale:
                     self.stale = self.last_clock
                 self.state = self.pending = None
+                self.started_here = False
                 self.paused = False
                 self.warning = ''
         if self.pending and now>=self.deadline:
+            if self.pending=='start':
+                self.started_here = False
             self.warning = {'mute':'Mute unconfirmed','unmute':'Unmute unconfirmed',
                             'end':'End unconfirmed','start':'Start unconfirmed'}[self.pending]
             self.pending = None

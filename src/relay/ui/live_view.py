@@ -8,15 +8,19 @@ import time
 from urllib.parse import urlparse,unquote
 import gi
 gi.require_version('Gtk','4.0')
-from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
+gi.require_version('Vte','3.91')
+from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf, Vte
 from relay import ICONS
+from relay.data.usage import agy_quota
 from relay.agents import actions, antigravity, approvals
 from relay.agents.activity import VOICE_KEYS, interrupt_footer
-from relay.agents.parsing import (GENERIC, _ART, _META, _PROMPT, _RULE, cli_owns_screen, input_field,
-                                 line_key, mask_images, parse_screen, prompt_frame, prompt_is_empty,
-                                 reflow_prose, status_color)
+from relay.agents.parsing import (GENERIC, _ART, _META, _PROMPT, _RULE, _SCREEN_RULE, _SCROLL_COUNT, cli_owns_screen, cli_region, new_rows,
+                                 cli_title, input_field, line_key, mask_images, parse_screen,
+                                 prompt_frame, prompt_is_empty, prompt_row, reflow_prose, relay_hints,
+                                 runs_markup, screen_runs, status_color, footer_hints)
 from relay.ui import attachments, fx
 from relay.ui.dictation import Voice
+from relay.ui import mic_level
 from relay.ui.preview import IMAGES
 
 _DECODER = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-preview')
@@ -32,6 +36,43 @@ class PromptEditor(Gtk.TextView):
             offset = min(adj.get_value(),max(0,adj.get_upper()-height))
             adj.configure(offset,0,adj.get_upper(),adj.get_step_increment(),height*.9,height)
 
+
+_OPTION_ROW = re.compile(r'^\s*(?:[❯›>]\s*)?\d+[.)]\s')
+
+
+def menu_header(menu,screen,before):
+    """(question, context, start) for a menu's card. A frameless picker like
+    Codex's /model has its title just above its options and transcript above
+    that, so start where the screen changed since the last prompt."""
+    since = new_rows(screen,before) if before and menu.kind!='approval' else None
+    if since is None or since<=menu.start:
+        return menu.question,menu.context,menu.start
+    rows = screen.splitlines()
+    first = next((i for i in range(since,len(rows)) if _OPTION_ROW.match(rows[i])),None)
+    if first is None:
+        return menu.question,menu.context,menu.start
+    lines = [r.strip() for r in rows[since:first] if r.strip() and not _SCREEN_RULE.match(r)]
+    if menu.tabs and menu.tabs in lines:
+        lines.remove(menu.tabs)
+    if not lines:
+        return menu.question,menu.context,since
+    return lines[0],'\n'.join(lines[1:]),since
+
+
+def picker_notes(menu,screen):
+    """Lines a picker shows between its options and its key hints, with the
+    CLI's key words in Relay's form: "● High effort  ← →  adjust"."""
+    if menu.kind=='approval':
+        return ()
+    rows = screen.splitlines()
+    _,end,hints,_ = cli_region(screen)
+    notes = []
+    for row in reversed(rows[menu.start:hints]):
+        if _OPTION_ROW.match(row) or row.lstrip().startswith('▸'):
+            break
+        if row.strip() and not _SCROLL_COUNT.match(row):
+            notes.insert(0,re.sub(r'\s*←/→ to (\w+)',r'   ← →  \1',row.strip()))
+    return tuple(notes)
 
 class LiveView(Gtk.Box):
     """A transient view of the actual PTY. No model requests or provider credentials."""
@@ -202,6 +243,10 @@ class LiveView(Gtk.Box):
         self.panel = Gtk.ScrolledWindow(child=self.menu_label,visible=False,min_content_height=44,
                        propagate_natural_height=True,max_content_height=160,hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.panel.add_css_class('agent-panel')
+        # The CLI's own input, under review: say whose it is and how to leave.
+        self.panel_hint = Gtk.Label(xalign=0,visible=False,ellipsize=Pango.EllipsizeMode.END,
+                                    label=f'Enter  send     Esc  back to your draft     Typing edits {self.brand.name}\u2019s input')
+        self.panel_hint.add_css_class('hint')
         # Unified native card for approvals, pickers and multi-choice/forms.
         self.choice = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6,visible=False)
         self.choice.add_css_class('choice-area')
@@ -217,9 +262,32 @@ class LiveView(Gtk.Box):
         # Queued follow-up messages waiting for the current turn.
         self.queue_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,visible=False)
         self.queue_box.add_css_class('queue-strip')
+        # A CLI's own screen (a slider, a picker, a status page) drawn in
+        # Relay's style. Keys go to the CLI, which stays the source of truth.
+        self.screen_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=8,visible=False)
+        self.screen_card.add_css_class('cli-screen')
+        self.screen_title = Gtk.Label(xalign=0,ellipsize=Pango.EllipsizeMode.END,visible=False)
+        self.screen_title.add_css_class('cli-screen-title')
+        self.screen_card.append(self.screen_title)
+        self.screen_body = Gtk.Label(xalign=0,yalign=0,use_markup=True)
+        self.screen_body.add_css_class('cli-screen-body')
+        self.screen_scroll = Gtk.ScrolledWindow(child=self.screen_body,propagate_natural_height=True,
+                                                max_content_height=380)
+        self.screen_card.append(self.screen_scroll)
+        self.screen_hint = Gtk.Label(xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
+        self.screen_hint.add_css_class('hint')
+        self.screen_card.append(self.screen_hint)
+        self.screen_key = None
+        self.screen_since = None
+        self.screen_leaving = None
+        self.screen_retry = None
+        self.prompt_screen = None
+        self.menu_header = None
         pane.append(self.choice)
         pane.append(self.slash_box)
+        pane.append(self.screen_card)
         pane.append(self.panel)
+        pane.append(self.panel_hint)
         self.queue_scroll = Gtk.ScrolledWindow(child=self.queue_box,propagate_natural_height=True,
                               max_content_height=128,hscrollbar_policy=Gtk.PolicyType.NEVER)
         pane.append(self.queue_scroll)
@@ -259,7 +327,7 @@ class LiveView(Gtk.Box):
         if self.brand.provider in VOICE_KEYS:
             key = 'F8' if self.brand.provider=='codex' else 'F6'
             self.call_start = fx.icon_control(Gtk.Button(focus_on_click=False,
-                tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Audio handled by the provider'))
+                tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Provider audio and a local mic meter for the orb'))
             self.call_start.set_child(Gtk.Image.new_from_file(str(ICONS/'call-start.svg')))
             self.call_start.add_css_class('send-btn')
             self.call_start.connect('clicked',lambda *_: window.voice_action('start'))
@@ -279,6 +347,7 @@ class LiveView(Gtk.Box):
         self.insert.connect('clicked',lambda *_: window.send_live())
         line.append(self.insert)
         self.footer = Gtk.Label(xalign=0,visible=False,ellipsize=Pango.EllipsizeMode.END)
+        self.footer_keys = set()
         self.footer.add_css_class('agent-footer')
         pane.append(self.footer)
         self.last = ''
@@ -406,6 +475,18 @@ class LiveView(Gtk.Box):
             self.voice.stop()
         self.session.direct = mode
         self.bottom.set_visible(not mode)
+        if mode=='screen':
+            self.choice.set_visible(False)
+            self.slash_box.set_visible(False)
+            self.panel.set_visible(False)
+            self.panel_hint.set_visible(False)
+            self.current_menu = self.current_slash = None
+            self.choice_key = self.slash_key = None
+            self.render_screen(screen)
+            self.footer.hide()
+            self.focus_input()
+            return 'screen'
+        self.hide_screen()
         menu = approvals.parse(screen) if mode=='choice' else None
         if mode=='slash':
             self.session.capture_colors()
@@ -417,21 +498,35 @@ class LiveView(Gtk.Box):
         self.choice.set_visible(bool(menu))
         self.slash_box.set_visible(bool(slash))
         self.panel.set_visible(False)
+        self.panel_hint.set_visible(False)
         if menu:
+            notes = picker_notes(menu,screen)
+            header = self.menu_header = menu_header(menu,screen,self.prompt_screen)
             # Keys go to the CLI; its own selection is the source of truth. Rebuild only on change.
-            key = (menu.signature,menu.selected.number if menu.selected else None,tuple(o.checked for o in menu.options),menu.tabs)
+            key = (menu.signature,menu.selected.number if menu.selected else None,tuple(o.checked for o in menu.options),menu.tabs,notes,header)
             if key!=self.choice_key:
                 self.choice_key = key
                 while child := self.choice.get_first_child():
                     self.choice.remove(child)
-                self.choice.append(self.window.approval_card(self.session,menu=menu))
+                self.choice.append(self.window.approval_card(self.session,menu=menu,header=header[:2]))
+                if notes:
+                    # Settings under a picker's options, like /model's effort level.
+                    note = Gtk.Label(label='\n'.join(notes),xalign=0,wrap=True)
+                    note.add_css_class('picker-notes')
+                    self.choice.append(note)
                 parts = ['↑ ↓  choose']
                 if menu.multi:
                     parts.append('Space  toggle')
                 if menu.tabs:
                     parts.append('← →  section')
                 parts.extend(['Enter  confirm','Esc  cancel','or click'])
-                hint = Gtk.Label(label='     '.join(parts),xalign=0)
+                rows = screen.splitlines()
+                _,end,hints,_ = cli_region(screen)
+                if menu.kind!='approval' and hints<end:
+                    # A picker names its own keys, like /model's "s to use this
+                    # session only". Show those, since every key reaches the CLI.
+                    parts = [relay_hints(rows[hints:end]),'or click']
+                hint = Gtk.Label(label='     '.join(parts),xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
                 hint.add_css_class('hint')
                 self.choice.append(hint)
             self.footer.hide()
@@ -456,6 +551,7 @@ class LiveView(Gtk.Box):
             field = input_field(screen,cursor) if mode=='input' else ''
             self.menu_label.set_text(mask_images(field,self.session.image_refs))
             self.panel.set_visible(bool(field))
+            self.panel_hint.set_visible(mode=='input' and bool(field))
             if field:
                 GLib.idle_add(self.panel_to_bottom)
             self.footer.hide()
@@ -471,6 +567,76 @@ class LiveView(Gtk.Box):
         adj.set_value(adj.get_upper()-adj.get_page_size())
         return False
 
+    def render_screen(self,screen):
+        """Draw the CLI's own screen as a card: its rows in its own colors,
+        its title on top and its key hints in Relay's style underneath."""
+        rows = screen.splitlines()
+        start,end,hints,full = cli_region(screen,self.prompt_screen)
+        try:
+            runs = screen_runs(self.session.term.get_text_format(Vte.Format.HTML) or '')
+        except (GLib.Error,TypeError):
+            runs = []
+        if len(runs)<end or any(''.join(t for t,_ in runs[i]).rstrip()!=rows[i].rstrip()
+                                for i in range(start,hints)):
+            # The export and the text grid disagree mid-redraw. Draw plain text.
+            runs = [[(row,'')] for row in rows]
+        hint_rows = rows[hints:end]
+        title = None
+        if full and start<hints:
+            title,top_hint = cli_title(rows[start])
+            if top_hint:
+                start += 1
+                hint_rows = hint_rows+[top_hint]
+        body = list(range(start,hints))
+        while body and not rows[body[-1]].strip():
+            body.pop()
+        if (not title and len(body)>2 and len(rows[body[0]].strip())<=40
+                and not rows[body[1]].strip()):
+            # A short first line set apart by a blank one is the screen's heading.
+            title = rows[body[0]].strip()
+            body = body[2:]
+            while body and not rows[body[0]].strip():
+                body.pop(0)
+        indent = min((len(rows[i])-len(rows[i].lstrip()) for i in body if rows[i].strip()),default=0)
+        markup = '\n'.join(runs_markup(runs[i],indent) for i in body)
+        hint = relay_hints(hint_rows)
+        key = (markup,title,hint,full)
+        if key==self.screen_key:
+            return
+        self.screen_key = key
+        self.screen_title.set_text(title or '')
+        self.screen_title.set_visible(bool(title))
+        self.screen_body.set_markup(markup)
+        # A CLI that indents its whole screen deeply is centering it, like a slider.
+        self.screen_body.set_halign(Gtk.Align.CENTER if not full and indent>=12 else Gtk.Align.FILL)
+        self.screen_hint.set_text(hint)
+        self.screen_hint.set_visible(bool(hint))
+        # A full page takes the transcript's place; an inline picker sits below it.
+        self.scroll.set_visible(not full)
+        self.screen_card.set_vexpand(full)
+        self.screen_scroll.set_vexpand(full)
+        self.screen_scroll.set_max_content_height(-1 if full else 380)
+        if full:
+            self.screen_card.add_css_class('full')
+        else:
+            self.screen_card.remove_css_class('full')
+        self.screen_card.set_visible(True)
+
+    def retry_screen(self,delay):
+        if self.screen_retry:
+            GLib.source_remove(self.screen_retry)
+        def retry():
+            self.screen_retry = None
+            self.changed()
+            return False
+        self.screen_retry = GLib.timeout_add(max(1,int(delay)//1000+1),retry)
+
+    def hide_screen(self):
+        if self.screen_card.get_visible():
+            self.screen_card.set_visible(False)
+            self.scroll.set_visible(True)
+            self.screen_key = None
+
     def stop(self):
         self.stop_wheel()
         self.history.position = None if self.follow else self.scroll.get_vadjustment().get_value()
@@ -481,11 +647,15 @@ class LiveView(Gtk.Box):
         if self.slash_retry:
             GLib.source_remove(self.slash_retry)
             self.slash_retry = None
+        if self.screen_retry:
+            GLib.source_remove(self.screen_retry)
+            self.screen_retry = None
         if self.pin_tick is not None:
             self.remove_tick_callback(self.pin_tick)
             self.pin_tick = None
         self.attachments.stop()
         self.voice.stop()
+        self.sync_mic_meter(False)
         if self.shimmer_tick is not None:
             self.pill_text.remove_tick_callback(self.shimmer_tick)
             self.shimmer_tick = None
@@ -529,6 +699,7 @@ class LiveView(Gtk.Box):
         self.mic.set_visible(not connected)
         if not connected:
             self.orb.show_state(None,False)
+            self.sync_mic_meter(False)
             return
         muted = call.state=='Muted'
         title = orb = call.label
@@ -545,9 +716,13 @@ class LiveView(Gtk.Box):
         elif title=='Heard':
             title = 'Heard you'
         self.orb.show_state(orb,animate)
+        self.sync_mic_meter(orb=='Listening' and animate and not self.session.direct)
         elapsed = max(0,int(time.monotonic()-call.since)) if call.state else 0
         detail = '  ·  '.join([self.brand.name,f'{elapsed//60:02d}:{elapsed%60:02d}']+(work[1] if work else []))
-        self.call_title.set_text(title,animate)
+        # Mic state and warnings must be legible even mid-transition. Keep
+        # the scramble for ordinary activity changes and animate the orb.
+        scramble = animate and not (call.pending or call.warning or orb in ('Listening','Muted','Mic on'))
+        self.call_title.set_text(title,scramble)
         if self.call_detail.get_text()!=detail:
             self.call_detail.set_text(detail)
             self.call_detail.set_tooltip_text(detail)
@@ -557,11 +732,40 @@ class LiveView(Gtk.Box):
             self.call_mute.set_child(Gtk.Image.new_from_file(str(ICONS/icon)))
             self.call_mute.set_tooltip_text(mute)
             self.call_mute.update_property([Gtk.AccessibleProperty.LABEL],[mute])
-        self.call_bar.set_tooltip_text('Muted while you were away. Relay unmutes it when you return.'
-            if call.paused and muted else
-            'Voice state reported by '+self.brand.name+'. Switching away mutes until you return.')
+        meter = getattr(self,'mic_meter',None)
+        hint = ('Muted while you were away. Relay unmutes it when you return.' if call.paused and muted
+                else 'Voice state reported by '+self.brand.name+'. Switching away requests mute.')
+        if meter and meter.running:
+            hint += '\nRelay is measuring local microphone volume for the orb. Audio is discarded.'
+        elif meter and meter.failed:
+            hint += '\nLocal microphone meter unavailable.'
+        self.call_bar.set_tooltip_text(hint)
         self.call_bar.set_sensitive(not self.session.direct and not call.pending and
                                     not self.sending and self.session.state!='approval')
+
+    def sync_mic_meter(self,listening,*_):
+        """Run the orb's level meter only while the call listens in this focused tab."""
+        meter = getattr(self,'mic_meter',None)
+        window = self.window
+        run = listening and self.running and mic_level.wanted(
+            self.session.voice_call,window.active is self.session and window.composer is self,
+            window.is_active(),True,bool(self.voice.state))
+        if run:
+            if meter is None:
+                meter = self.mic_meter = mic_level.MicMeter()
+                # Leaving the window stops the meter at once, not on the next poll.
+                self.focus_signal = window.connect('notify::is-active',
+                    lambda *_: self.running and self.call_indicator(
+                        self.session.animate and fx.animations(self)))
+            meter.start()
+            self.orb.listen(meter if meter.running else None)
+            return
+        self.orb.listen(None)
+        if meter is not None:
+            meter.stop()
+            if not self.running:
+                window.disconnect(self.focus_signal)
+                self.mic_meter = None
 
     def agent_activity(self,now=None):
         """The verb and details for agent work, or None when idle.
@@ -786,7 +990,7 @@ class LiveView(Gtk.Box):
 
     def refresh(self,*_):
         self.tick = None
-        if self.sending or not self.running:
+        if self.sending or not self.running or self.session.leaving_input:
             return False
         screen,cursor = self.window.visible_text(),self.session.cursor_line()
         mode = self.session.direct
@@ -807,17 +1011,45 @@ class LiveView(Gtk.Box):
         if self.slash_retry:
             GLib.source_remove(self.slash_retry)
             self.slash_retry = None
-        if not palette and cli_owns_screen(screen,cursor,self.brand):
-            # Keep the last readable transcript rather than drawing the CLI's
-            # own screen as text, and hand that screen its keys if it stays.
-            self.window.cli_screen(self.session)
-            return False
-        if palette and (palette.items or not detected_menu):
+        now = GLib.get_monotonic_time()
+        owned = not palette and cli_owns_screen(screen,cursor,self.brand)
+        if owned:
+            # The CLI drew its own screen. Show it as a card once it holds
+            # past a single redraw frame, and send it the keys.
+            self.screen_leaving = None
+            if self.session.direct!='screen':
+                if self.screen_since is None:
+                    self.screen_since = now
+                if now-self.screen_since<90000:
+                    self.retry_screen(self.screen_since+90000-now)
+                    return False
+            self.screen_since = None
+            mode = 'screen'
+        else:
+            self.screen_since = None
+            prompted = prompt_row(screen,cursor)[0] is not None
+            if prompted:
+                # Rows unchanged from here on are transcript when a CLI screen opens.
+                self.prompt_screen = screen
+            if (self.session.direct in ('screen','slash') and not palette and detected_menu is None
+                    and not prompted):
+                # Running a command or closing its screen, the CLI repaints
+                # before its prompt or its next screen is up. Hold what's
+                # shown over those frames rather than flash them.
+                if self.screen_leaving is None:
+                    self.screen_leaving = now+450000
+                if now<self.screen_leaving:
+                    self.retry_screen(self.screen_leaving-now)
+                    return False
+            self.screen_leaving = None
+        if owned:
+            pass
+        elif palette and (palette.items or not detected_menu):
             self.slash_grace = None
         elif detected_menu is not None or antigravity.needs_terminal(screen):
             mode = 'choice'
-        elif mode=='slash':
-            mode = None if prompt_is_empty(screen,cursor,self.brand) else 'input'
+        elif mode in ('screen','slash'):
+            mode = None if prompt_is_empty(screen,cursor,self.brand) else ('input' if input_field(screen,cursor) else None)
         elif mode=='choice' and prompt_is_empty(screen,cursor,self.brand):
             mode = None
         elif self.session.state=='approval' and not prompt_is_empty(screen,cursor,self.brand):
@@ -834,6 +1066,17 @@ class LiveView(Gtk.Box):
                     if self.last:
                         return False
                     screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
+                elif mode=='screen':
+                    # The transcript above a CLI screen doesn't change while
+                    # it's open. Keep the last one, scroll position and all.
+                    if self.last:
+                        return False
+                    start,_,_,full = cli_region(screen,self.prompt_screen)
+                    above = [] if full else screen.splitlines()[:start]
+                    # The CLI's rule belongs to its screen, not the transcript.
+                    while above and (not above[-1].strip() or _SCREEN_RULE.match(above[-1])):
+                        above.pop()
+                    screen,cursor = '\n'.join(above),None
                 elif mode=='input':
                     field = input_field(screen,cursor)
                     if field:
@@ -842,7 +1085,10 @@ class LiveView(Gtk.Box):
                         screen,cursor = '\n'.join(rows[:start]),None
             elif isinstance(widget,approvals.Menu):
                 # The card shows the approval/choice. Keep the conversation above it, without a duplicate.
-                screen,cursor = '\n'.join(screen.rstrip().splitlines()[:widget.start]),None
+                start = widget.start
+                if widget is self.current_menu and self.menu_header:
+                    start = self.menu_header[2]
+                screen,cursor = '\n'.join(screen.rstrip().splitlines()[:start]),None
         text,footer,thinking = parse_screen(screen,cursor)
         # The spinner can be the only change on a redraw. Sample the live
         # session on its leading edge so the pill, Stop and queue agree even
@@ -861,14 +1107,18 @@ class LiveView(Gtk.Box):
             self.session.capture_colors()
             self.last_footer,self.last_screen = footer,text
         colors = self.session.colors
+        # Show only hints Relay honors; the keys they name go to the CLI.
+        parts,self.footer_keys = footer_hints(footer)
+        shown = '   ·   '.join(s for _,s in parts)
         self.footer.set_markup('   ·   '.join(
-            f'<span foreground="{color}">{GLib.markup_escape_text(part)}</span>'
-            if (color:=status_color(part,colors)) else GLib.markup_escape_text(part)
-            for part in footer.split('   ·   ')) if footer else '')
-        if not mode:
-            self.session.last_footer_text = footer
-        self.footer.set_tooltip_text(footer or None)
-        self.footer.set_visible(bool(footer) and not mode)
+            f'<span foreground="{color}">{GLib.markup_escape_text(s)}</span>'
+            if (color:=status_color(part,colors)) else GLib.markup_escape_text(s)
+            for part,s in parts))
+        if not mode and self.brand.provider=='agy':
+            previous = self.session.quota_reading
+            self.session.quota_reading = agy_quota(footer,previous=previous) or previous
+        self.footer.set_tooltip_text(shown or None)
+        self.footer.set_visible(bool(shown) and not mode)
         text = mask_images(text,self.session.image_refs)
         cols = self.session.term.get_column_count()
         if self.brand!=GENERIC:

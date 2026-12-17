@@ -604,6 +604,8 @@ class VoiceOrb(Gtk.DrawingArea):
         self.t = None
         self.phase = 0.0
         self.ring = 0.0
+        self.source = None     # an object with .level in 0..1, while listening
+        self.voice = 0.0       # the smoothed level the contours follow
         self.set_draw_func(self.draw_orb)
         self.connect('map',self.sync)
         self.connect('unmap',self.sync)
@@ -624,8 +626,27 @@ class VoiceOrb(Gtk.DrawingArea):
             self.sync()
             self.queue_draw()
 
+    def listen(self,source):
+        """Follow a microphone level source while listening, or None to stop."""
+        if source is not self.source:
+            self.source = source
+            self.sync()
+
+    def listening(self,weights=None):
+        """How much of the blended state is the plain listening shape."""
+        return max(0.0,1-sum(weights or self.blend.value(self.now())))
+
+    def follow(self,dt,level):
+        """Ease the voice level: quick to rise, slower to fall. Pure, for tests."""
+        rate = 22 if level>self.voice else 5
+        self.voice += (level-self.voice)*min(1.0,dt*rate)
+        if self.voice<.002 and level==0:
+            self.voice = 0.0
+        return self.voice
+
     def sync(self,*_):
-        if self.get_mapped() and (self.moving or self.blend.active(self.now())):
+        if self.get_mapped() and (self.moving or self.blend.active(self.now())
+                                  or self.source is not None or self.voice>0):
             if self.tick is None:
                 self.t = None
                 self.tick = self.add_tick_callback(self.frame)
@@ -638,15 +659,19 @@ class VoiceOrb(Gtk.DrawingArea):
         if self.t is None:
             self.t = t
         dt = t-self.t
-        if dt>=.03:
+        if dt>=.012:
             self.t = t
-            s = self.blend.value(t)[0]
+            weights = self.blend.value(t)
+            s = weights[0]
             dt = min(dt,.1)
+            level = self.source.current_level if self.source is not None else 0.0
+            v = self.follow(dt,level)*self.listening(weights)
             # Integrate, so a speed change never jumps the contours or the ring.
-            self.phase += dt*(1.9+3.3*s)
+            self.phase += dt*(1.9+3.3*s+2.4*v)
             self.ring += dt*(-.52+1.77*s)
             self.queue_draw()
-        if not self.moving and not self.blend.active(t):
+        if (not self.moving and not self.blend.active(t)
+                and self.source is None and self.voice==0):
             self.tick = None
             self.queue_draw()
             return False
@@ -655,29 +680,33 @@ class VoiceOrb(Gtk.DrawingArea):
     def draw_orb(self,area,cr,width,height):
         cr.translate(width/2,height/2)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        s,w,m,k = self.blend.value(self.now())
+        s,w,m,k = weights = self.blend.value(self.now())
         quiet = min(1.0,m+k)
         live = 1-quiet
         phase = self.phase
+        # Your voice swells the listening contours; other states ignore it.
+        # Expand the quiet end of the meter. Keep the outline inside the
+        # 56px canvas even at full scale, and keep silence at zero.
+        v = min(1.0,self.voice)**.55*self.listening(weights)
         if live>.002:
             a,b,c,d = self.colors
-            halo = cairo.RadialGradient(0,0,0,0,0,28)
-            halo.add_color_stop_rgba(0,*c,.55*live)
-            halo.add_color_stop_rgba(.52,*a,.3*live)
+            halo = cairo.RadialGradient(0,0,0,0,0,27)
+            halo.add_color_stop_rgba(0,*c,min(1.0,.55+.35*v)*live)
+            halo.add_color_stop_rgba(.52,*a,(.3+.55*v)*live)
             halo.add_color_stop_rgba(1,*a,0)
             cr.set_source(halo)
             cr.paint()
             outer = mix(b,d,s)
-            amp = 1.1+1.4*s
+            amp = 1.1+1.4*s+1.5*v
             # Six offset, luminous contours give the sphere depth at small sizes.
             for j in range(6):
                 u = j/5
-                cr.set_source_rgba(*mix(a,outer,u),(.38+.52*u)*live)
-                cr.set_line_width(.85+.35*u)
+                cr.set_source_rgba(*mix(mix(a,outer,u),(.94,1,1),.45*v),min(1,.38+.52*u+.24*v)*live)
+                cr.set_line_width(.85+.35*u+.65*v)
                 for i in range(65):
                     q = math.tau*i/64
                     wave = math.sin(3*q+phase+u*3)+.6*math.cos(5*q-phase*.82+u*2)
-                    r = 11+5*u+amp*wave+math.sin(phase)
+                    r = 10+5*u+amp*wave+math.sin(phase)*(1-.5*v)+6.5*v
                     cr.line_to(r*math.cos(q),r*math.sin(q))
                 cr.close_path()
                 cr.stroke()
@@ -694,7 +723,7 @@ class VoiceOrb(Gtk.DrawingArea):
                 cr.stroke()
             # The dot opens into five level bars as playback starts.
             cr.set_source_rgba(.93,1,1,.96*live)
-            dot = (2.6+.7*math.sin(phase))*(1-s)
+            dot = (2.6+.7*math.sin(phase))*(1-s)+5.5*v
             if dot>.05:
                 cr.arc(0,0,dot,0,math.tau)
                 cr.fill()
@@ -765,6 +794,8 @@ class Scramble:
 
     def set_text(self,text,animate=True):
         if text==self.target:
+            if not animate and self.tick is not None:
+                self.finish()
             return
         shown = self.label.get_text()
         self.target = text
@@ -799,28 +830,109 @@ class Scramble:
 
 
 class Waveform(Gtk.DrawingArea):
-    """The last 36 microphone level samples, oldest at the left."""
+    """Microphone levels scrolling right to left, oldest at the left.
+
+    Samples arrive every 25 ms in uneven bursts. A playhead advances with the
+    frame clock and is gently locked to the newest sample, so the bars glide
+    at the display's frame rate instead of jumping one slot per sample."""
+    SLOTS = 36
+    RATE = 40.0       # level samples per second (one per 25 ms of audio)
+    LAG = 1.6         # samples held back to absorb delivery jitter
+
     def __init__(self,provider):
         super().__init__(content_width=144,content_height=30,visible=False,can_target=False)
         self.colors = [rgb(c) for c in PALETTES[provider][:2]]
         self.samples = ()
+        self.end = 0              # index one past the newest sample
+        self.playhead = None      # fractional sample index at the right edge
+        self.gain = 0.0           # fades the bars out when the stream stops
+        self.live = False
+        self.t = None
+        self.tick = None
         self.set_draw_func(self.draw_signal)
+        self.connect('map',self.sync)
+        self.connect('unmap',self.sync)
 
-    def set_levels(self,samples):
-        self.samples = samples
+    def set_levels(self,samples,end=None):
+        """Show `samples`, the most recent levels, ending at index `end`.
+
+        Without an index each call counts as one new sample. An empty
+        sequence means the stream paused: the bars settle to the baseline."""
+        samples = tuple(samples)
+        if samples:
+            self.end = end if end is not None else self.end+1
+            self.samples = samples
+            self.live = True
+        else:
+            self.live = False
+            if end==0 or self.playhead is None:
+                self.samples = ()
+        self.sync()
         self.queue_draw()
 
+    def value(self,index):
+        base = self.end-len(self.samples)
+        if base<=index<self.end:
+            return self.samples[index-base]
+        return 0.0
+
+    def sync(self,*_):
+        wanted = self.get_mapped() and (self.live or self.gain>.002)
+        if wanted and self.tick is None:
+            self.t = None
+            self.tick = self.add_tick_callback(self.frame)
+        elif not wanted and self.tick is not None:
+            self.remove_tick_callback(self.tick)
+            self.tick = None
+
+    def advance(self,dt):
+        """Move the playhead and gain by dt seconds. Pure, for tests."""
+        target = self.end-self.LAG
+        if self.playhead is None or abs(target-self.playhead)>8:
+            self.playhead = target
+        else:
+            # Advance at the audio rate, and pull gently toward the newest
+            # sample so bursts and gaps neither jump nor drift.
+            self.playhead += dt*self.RATE if self.live else 0.0
+            self.playhead += (target-self.playhead)*min(1.0,dt*5)
+        goal = 1.0 if self.live else 0.0
+        self.gain += (goal-self.gain)*min(1.0,dt*(14 if goal else 6))
+
+    def frame(self,_,clock):
+        t = clock.get_frame_time()/1e6
+        dt = 0.0 if self.t is None else min(.1,t-self.t)
+        self.t = t
+        self.advance(dt)
+        self.queue_draw()
+        if not self.live and self.gain<=.002:
+            self.gain = 0.0
+            self.tick = None
+            return False
+        return True
+
+    def bars(self):
+        """(x fraction, level, edge alpha) for every slot on screen."""
+        head = self.end-self.LAG if self.playhead is None else self.playhead
+        first = math.floor(head)-self.SLOTS
+        out = []
+        for j in range(first,first+self.SLOTS+2):
+            # Sample `head` sits at the right edge; older ones drift left.
+            slot = j-head+self.SLOTS-.5
+            if slot<-.5 or slot>self.SLOTS-.5:
+                continue
+            edge = min(1.0,(slot+.5)/1.5,(self.SLOTS-.5-slot)/1.0+.25)
+            out.append((slot/self.SLOTS+.5/self.SLOTS,self.value(j)*self.gain,max(0.0,edge)))
+        return out
+
     def draw_signal(self,area,cr,width,height):
-        values = (0.,)*(36-len(self.samples))+self.samples
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        for i,value in enumerate(values):
-            phase = i/35
+        for x,value,edge in self.bars():
+            phase = min(1.0,max(0.0,x))
             color = mix(*self.colors,phase)
-            x = width*(i+.5)/36
-            radius = value**.8*(height-6)/2
+            radius = value**.57*(height-6)/2
             for line,alpha in ((4.5,.12*value),(2.4,(.35+.65*phase)*(.46+.54*value))):
-                cr.set_source_rgba(*color,alpha)
+                cr.set_source_rgba(*color,alpha*edge)
                 cr.set_line_width(line)
-                cr.move_to(x,height/2-radius)
-                cr.line_to(x,height/2+radius+.12)
+                cr.move_to(width*x,height/2-radius)
+                cr.line_to(width*x,height/2+radius+.12)
                 cr.stroke()

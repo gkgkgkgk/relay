@@ -1,13 +1,21 @@
 import os
 import sys
 from pathlib import Path as _Path
-sys.path.insert(0,str(_Path(__file__).resolve().parent.parent/'src'))
+_root = _Path(__file__).resolve().parent.parent
 import subprocess
-if os.environ.get('RELAY_TEST_PACKAGE'):
-    sys.path.insert(0,'result/lib/python')
+_source = _root/('result/lib/python' if os.environ.get('RELAY_TEST_PACKAGE') else 'src')
+sys.path.insert(0,str(_source))
+import relay
+assert _Path(relay.__file__).resolve().is_relative_to(_source.resolve()), 'Unexpected Relay package'
 import tempfile
 test_state = tempfile.TemporaryDirectory()
 os.environ['XDG_STATE_HOME'] = test_state.name
+# Nothing in this test may open the real microphone: the call orb's level meter
+# and dictation both read this stand-in tone unless a step patches in its own.
+_tone = _Path(test_state.name)/'tone-recorder'
+_tone.write_text('#!'+sys.executable+'\nimport sys,time\nwhile True:\n sys.stdout.buffer.write(bytes([0,24,0,232])*160)\n sys.stdout.flush()\n time.sleep(.01)\n')
+_tone.chmod(0o700)
+os.environ['RELAY_RECORDER'] = str(_tone)
 from relay import ICONS
 from relay.app import Relay, GLib, Gtk, Path, Vte, content
 from relay.agents.activity import infer
@@ -301,6 +309,13 @@ sleep 10
                     assert view.call_bar.get_visible() and not view.mic.get_sensitive()
                     assert src.call=='Listening' and not src.call_pending
                     assert view.orb.state=='Listening' and not view.call_start.get_visible()
+                    assert view.call_title.label.get_text()=='Listening'
+                    if src.animate and view.get_settings().get_property('gtk-enable-animations'):
+                        # Listening in the focused tab: the orb follows a level-only meter.
+                        assert view.mic_meter.running and view.orb.source is view.mic_meter
+                        meter = view.mic_meter
+                    else:
+                        meter = None
                     if not codex:
                         screen.return_value = screen.return_value.replace('listening','speaking')
                         src.update()
@@ -317,6 +332,10 @@ sleep 10
                         assert not view.running
                     src.update()
                     assert feed.call_count==2 and src.call_pending=='mute'
+                    if view.running:
+                        view.indicator()
+                    # Leaving the tab or window stops the meter at once.
+                    assert not (meter and meter.running) and view.orb.source is None
                     feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
                     screen.return_value = transcript+prompt+'\n'+live.replace('mute','unmute')
                     src.update()
@@ -358,6 +377,7 @@ sleep 10
                     src.update()
                     view.indicator()
                     assert feed.call_count==4 and view.orb.state=='Muted'
+                    assert view.call_title.label.get_text()=='Muted'
                     if os.environ.get('SHOT') and not codex:
                         yield 140
                         subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-call-muted.png'],check=True)
@@ -392,6 +412,15 @@ sleep 10
                 assert meta and meta[0].has_tag(view.buf.get_tag_table().lookup('meta'))
             view.refresh()
             if provider=='claude':
+                # Settings can switch directly to a numbered picker, without
+                # an intervening chat prompt or a second redraw.
+                picker = '▔'*60+'\n  Select model\n  ❯ 1. Default\n    2. Sonnet\n↑/↓ to navigate · enter to save · esc to cancel'
+                with patch.object(w,'visible_text',return_value=picker),patch.object(src,'cursor_line',return_value=(2,'  ❯ 1. Default')):
+                    src.direct = 'screen'
+                    view.refresh()
+                    assert src.direct=='choice' and view.current_menu.selected.number==1
+                view.show_panel(None,src.screen(),src.cursor_line())
+                view.refresh()
                 # A transient missing spinner should neither unpin the pill
                 # nor flag completion. An actual end-of-turn row wins at once.
                 with patch.object(src.term,'get_text_format',return_value='* Proofing…\n❯ ') as grid:

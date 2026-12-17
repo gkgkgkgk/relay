@@ -76,7 +76,8 @@ class UsageAndResumeTest(unittest.TestCase):
             adb.commit()
             adb.close()
 
-            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex')}):
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / '.claude'), 'CODEX_HOME': str(home / '.codex'),
+                                         'XDG_STATE_HOME': str(home / 'state')}):
                 items = usage.collect(home=home, now=now)
             by_p = {i.provider: i for i in items}
             self.assertEqual(len(by_p['claude'].meters), 2)
@@ -87,6 +88,85 @@ class UsageAndResumeTest(unittest.TestCase):
             self.assertEqual(by_p['codex'].meters[0].severity, 'crit')
             self.assertIn('25.0k tokens', by_p['codex'].today_label)
             self.assertIn('42 steps', by_p['agy'].total_label)
+            # Without its opt-in status line indicator, Antigravity has no quota to show.
+            self.assertEqual(by_p['agy'].meters, [])
+            self.assertIn('Usage Indicators', by_p['agy'].note)
+
+    def test_stale_reading_after_its_reset(self):
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / '.claude.json').write_text(json.dumps({'cachedUsageUtilization': {'utilization': {
+                'five_hour': {'utilization': 29.3, 'resets_at': '2020-01-01T00:00:00+00:00'}}}}))
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / '.claude')}):
+                meter = usage.read_claude(home, now).meters[0]
+            self.assertTrue(meter.stale)
+            self.assertEqual(meter.reset_text, 'Reset since this reading')
+
+    def test_antigravity_status_line_quota(self):
+        # Antigravity 1.5.29 with usageIndicators ["context","quota","reset"].
+        footer = '? for shortcuts   ·   auto · Gemini 4 Neon · medium · ▄ 43%(3d)'
+        reading = usage.agy_quota(footer, now=100.)
+        self.assertEqual(reading, {'remaining': 43, 'reset': 3 * 86400, 'model': 'Gemini 4 Neon', 'seen': 100.})
+        self.assertEqual(usage.agy_quota('auto · Gemini 4 Neon · medium · █ 100%')['reset'], None)
+        self.assertEqual(usage.agy_quota('auto · Gemini 4 Neon · medium · ▁ 5%(2h30m)')['reset'], 9000)
+        for plain in ('auto · Gemini 4 Neon · medium', 'ctx 20% used', ''):
+            self.assertIsNone(usage.agy_quota(plain))
+
+    def test_antigravity_quota_from_a_tab_is_remembered(self):
+        now = 1_800_000_000.0
+        class Tab:
+            brand = type('Brand', (), {'provider': 'agy'})()
+            quota_reading = usage.agy_quota('auto · Gemini 4 Neon · medium · ▄ 43%(3d)',now)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(home / 'state')}):
+                agy = usage.collect([Tab()], home=home, now=now)[2]
+                self.assertEqual(agy.live_tabs, 1)
+                meter, = agy.meters
+                self.assertEqual((meter.label, meter.percent, meter.stale), ('Gemini 4 Neon quota', 57., False))
+                self.assertEqual(meter.percent_labels(), ('57% used', '43% left'))
+                self.assertEqual(meter.reset_text, 'resets in about 3d')
+                self.assertIn('open Antigravity tab', agy.note)
+                # With the tab closed, the last reading stays, labelled by age.
+                later = usage.collect(home=home, now=now + 7200)[2]
+                self.assertEqual(later.meters[0].percent, 57.)
+                self.assertIn('last seen 2h ago', later.note)
+                # Once its window resets, the reading no longer applies.
+                gone = usage.collect(home=home, now=now + 4 * 86400)[2]
+                self.assertTrue(gone.meters[0].stale)
+                still_open = usage.collect([Tab()],home=home,now=now+4*86400)[2]
+                self.assertTrue(still_open.meters[0].stale)
+                newer = Tab()
+                newer.quota_reading = usage.agy_quota('Gemini private text · ▄ 32%(3d)',now+60)
+                latest = usage.collect([Tab(),newer],home=home,now=now+120)[2]
+                self.assertEqual(latest.meters[0].percent,68.)
+                self.assertNotIn('private text',usage._state_file().read_text())
+                self.assertEqual(usage.agy_quota('▄ 32%(3d)',now+180,newer.quota_reading)['seen'],now+60)
+
+    def test_antigravity_quota_error_in_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            log = home / '.gemini/antigravity-cli/log'
+            log.mkdir(parents=True)
+            (log / 'cli-20261214_121044.log').write_text(
+                'I1214 12:10:44.900633     420 server_oauth.go:221] applyAuthResult: authMethod=consumer\n'
+                'E1214 15:19:11.262227  156167 errorreport.go:282] agent executor error: transport error '
+                '(ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription '
+                'to increase your limits. Resets in 1h4m22s.: RESOURCE_EXHAUSTED (code 429)\n')
+            at = usage.datetime(2026, 12, 14, 15, 19, 11).timestamp()
+            with patch.dict(os.environ, {'XDG_STATE_HOME': str(home / 'state')}):
+                agy = usage.read_agy(home, at + 60)
+                self.assertEqual(agy.meters[0].percent, 100.)
+                self.assertEqual(agy.meters[0].severity, 'crit')
+                self.assertEqual(agy.meters[0].reset_text, 'resets in 1h 3m')
+                self.assertIn('Quota reached', agy.note)
+                # After the reset there is nothing current to show.
+                self.assertEqual(usage.read_agy(home, at + 3 * 3600).meters, [])
+                old = usage.agy_quota('▄ 43%(3d)',at-60)
+                self.assertEqual(usage.read_agy(home,at+60,[old]).meters[0].percent,100.)
+                new = usage.agy_quota('▄ 30%(1h)',at+30)
+                self.assertEqual(usage.read_agy(home,at+60,[new]).meters[0].percent,70.)
 
     def test_resume_picker_args_all_harnesses(self):
         self.assertTrue(chats.picker_args('claude', ['--resume']))

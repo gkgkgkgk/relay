@@ -12,9 +12,9 @@ Relay is a Linux terminal for working with AI coding agents across many projects
 - **Live agent view.** Markdown, code, diffs and local images render as a readable chat. The CLI still owns the session, so its commands, tools and permissions all work as usual.
 - **Approvals anywhere.** Answer a permission prompt in the chat, from the sidebar of any window, or from the Attention list.
 - **Real activity.** A thinking pill shows what the agent is doing, for how long and how many tokens. Working tabs animate, and finished work you haven't seen gets a dot.
-- **Native voice.** Start a provider's own two-way voice call from the composer. Relay mutes it when you switch away and unmutes it when you come back.
+- **Native voice.** Start a provider's two-way call from the composer. A local PipeWire level meter animates the orb while the agent listens. Switching away requests mute. Returning requests unmute only for a mute Relay made. Check the call indicator for confirmation.
 - **Local dictation.** whisper.cpp runs on your machine, and the text lands in your draft, never sent until you send it.
-- **Interactive CLI screens.** Slash menus, choices and forms become controls. When a CLI opens its own full-screen view, such as `/buddy`, Relay hands it the keyboard and returns to chat afterwards.
+- **Interactive CLI screens.** Slash menus, choices and forms become controls. A CLI's own pages, such as `/config`, `/effort` or Codex's `/status`, open as cards in the chat with the CLI's colours and key hints, and close back to your draft.
 - **Chats and handoffs.** Browse every local Claude Code, Codex and Antigravity chat for a project. Resume one, or hand its context to a different agent.
 - **Usage at a glance.** Quota and token use across harnesses, side by side.
 - **Plain terminals too.** Shells and other programs run in a normal VTE terminal, with Ctrl Enter to run commands an agent suggested.
@@ -35,9 +35,10 @@ Relay keeps each CLI exactly as it is and adds what's missing around it:
 
 ## Running it
 
-Relay uses GTK 4, VTE and Python on NixOS, with flakes enabled.
+Relay uses GTK 4, VTE and Python on Linux. Use Nix with flakes enabled for the bundled runtime, or [use your distribution's packages](docs/guide.md#linux-without-nix).
 
 ```sh
+./relay --check-runtime                     # check dependencies without starting a session
 ./relay ~/Code/project-a ~/Code/project-b    # run from a checkout
 nix build --impure -f package.nix            # or build result/bin/relay and a desktop entry
 ```

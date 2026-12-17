@@ -102,6 +102,7 @@ def prompt_row(screen,cursor=None):
     screen,cursor = prompt_frame(screen,cursor)
     if antigravity.needs_terminal(screen):
         return None,None
+    screen,cursor = particle_frame(screen,cursor)
     lines = screen.splitlines()
     indexes = [n for n,line in enumerate(lines) if line.strip()]
     for n in reversed(indexes[-7:]):
@@ -145,9 +146,77 @@ def claude_suggestion(screen,cursor,brand):
 
 # Interactive screens say which keys drive them: "esc to close",
 # "←/→ to choose", "↑↓ to navigate · Enter to select", "press q to quit".
+# A lone braille dot is a particle in a CLI's animation; braille art comes in runs.
+_DOTS = re.compile(r'(?<![\u2800-\u28ff])[\u2801-\u28ff]{1,2}(?![\u2800-\u28ff])')
+_SPINNER = re.compile(r'^(\s*[\u2801-\u28ff]{1,2}\s+\w)')
+
+
+def without_particles(text):
+    """Drop the lone braille dots of a CLI's particle animation. Braille art
+    comes in runs, and a spinner leads its line before a word: both stay."""
+    out = []
+    for line in text.split('\n'):
+        lead = _SPINNER.match(line)
+        cut = lead.end() if lead else 0
+        out.append(line[:cut]+_DOTS.sub(' ',line[cut:]))
+    return '\n'.join(out)
+
+
+def particle_frame(screen,cursor):
+    """Clean only Codex's scattered-dot overlay around a known idle prompt.
+
+    A Braille character is valid user input, including inside code blocks.
+    Require both a placeholder at the empty caret and a neighboring particle
+    row. Never rewrite a transcript or a prompt with an active draft.
+    """
+    if not cursor or cursor[0]!=2 or not cursor[1].lstrip().startswith('›') or not _DOTS.search(cursor[1]):
+        return screen,cursor
+    clean = without_particles(cursor[1])
+    if not _HINT.match(clean.strip()[1:].strip()):
+        return screen,cursor
+    lines = screen.splitlines()
+    i = next((j for j in range(len(lines)-1,max(-1,len(lines)-9),-1)
+              if lines[j].strip()==cursor[1].strip()),None)
+    if i is None:
+        return screen,cursor
+    dots = [j for j in (i-1,i+1) if 0<=j<len(lines) and len(_DOTS.findall(lines[j]))>=3
+            and not without_particles(lines[j]).strip()]
+    if not dots:
+        return screen,cursor
+    for j in dots:
+        lines[j] = ''
+    lines[i] = clean
+    return '\n'.join(lines),(2,clean)
+
+
 _KEY_HINT = re.compile(r'(?:\b(?:esc|escape|enter|return|tab|space|ctrl\+\w|q)\s+(?:to|for)\s+\w'
                        r'|[←→↑↓](?:\s*/?\s*[←→↑↓])*\s+(?:to\s+)?\w'
                        r'|\bpress\s+\S+\s+to\s+\w)',re.I)
+
+
+# Codex writes hints as "key action": "k keep & next · esc dismiss & close · ^o copy".
+_KEY_ACTION = re.compile(r'^(?:esc|enter|tab|space|\^[a-z]|ctrl\+\w|shift\+tab|[a-z]|[←→↑↓]+(?:/(?:[←→↑↓]+|[a-z]))*)\s+[a-z]',re.I)
+
+# "↓ 31 more": a list's scroll counter, not a key.
+_SCROLL_COUNT = re.compile(r'^\s*[↑↓]\s*(?:\d+\s+more\b|$)')
+
+
+def hint_parts(line):
+    """A hint row's parts: "a · b", or Antigravity's "Keyboard: a  b"."""
+    board = re.match(r'^\s*Keyboard:\s*(.*)$',line,re.I)
+    parts = (re.split(r'\s{2,}',board[1].strip()) if board else
+             re.split(r'\s+[·•|│]\s+',line.strip()))
+    return [re.sub(r'^\[([^\]]{1,14})\](?=\s)',r'\1',p.strip()) for p in parts if p.strip()]
+
+
+def hint_row(line):
+    """A row that names the keys of the screen it belongs to."""
+    if _SCROLL_COUNT.match(line):
+        return False
+    if _KEY_HINT.search(line):
+        return True
+    parts = hint_parts(line)
+    return len(parts)>=2 and sum(bool(_KEY_ACTION.match(p)) for p in parts)>=2
 
 
 def cli_owns_screen(screen,cursor,brand):
@@ -162,14 +231,272 @@ def cli_owns_screen(screen,cursor,brand):
     rows = [line.strip() for line in screen.splitlines() if line.strip()]
     if len(rows)<3:
         return False    # A blank or clearing frame between redraws.
-    if not any(_KEY_HINT.search(line) for line in rows[:3]+rows[-8:]):
+    # A sentence in a streamed answer can itself say "press Enter to ...".
+    # Don't hand over the keyboard until we have a real navigation strip.
+    edge = rows if len(rows)<=11 else rows[:3]+rows[-8:]
+    controls = [part for line in edge if hint_row(line) for part in hint_parts(line)
+                if _KEY_ACTION.match(part) or _KEY_HINT.match(part)]
+    if len(controls)<2 and not any(re.match(r'^(?:esc(?:ape)?|q)\s+(?:to\s+)?(?:close|back|exit|quit|dismiss)\s*✕?$',p,re.I)
+                                   for p in controls):
         return False
-    if prompt_row(screen,cursor)[0] is not None or approvals.parse(screen):
+    if prompt_row(screen,cursor)[0] is not None:
+        return False
+    menu = approvals.parse(screen)
+    if menu and not page_menu(menu,rows):
         return False
     return infer(screen) not in ('working','approval')
 
 
+_PAGE_KEYS = re.compile(r'switch tabs|search|type to|to go back|to filter',re.I)
+
+
+def page_menu(menu,rows):
+    """A list that is really a CLI page, like Claude's /config: unnumbered
+    rows under hints for tabs, search or going back. Relay draws it as the
+    CLI's own screen, not as a question to answer."""
+    return (menu.kind!='approval' and not any(o.explicit_number for o in menu.options)
+            and any(hint_row(r) and _PAGE_KEYS.search(r) for r in rows[-4:]))
+
+
+_SCREEN_RULE = re.compile(r'^\s*[─━═▔▁_]{12,}\s*$')
+
+
+def new_rows(screen,before,limit=None):
+    """The first row of screen below the transcript that before (the last
+    screen with a prompt) showed above its prompt, or None. The CLI may have
+    scrolled since, so look for before's last transcript rows, not their place."""
+    if not before:
+        return None
+    old = before.splitlines()
+    prow = prompt_row(before,None)[0]
+    if prow is None:
+        # Without the caret, look for the prompt among the bottom rows.
+        filled = [n for n,line in enumerate(old) if line.strip()][-8:]
+        prow = next((n for n in reversed(filled) if _PROMPT.fullmatch(old[n].strip())),None)
+    if prow is None:
+        return None
+    rows = screen.splitlines()
+    limit = len(rows) if limit is None else limit
+    above = [r.rstrip() for r in old[:prow] if r.strip() and not _SCREEN_RULE.match(r) and not _RULE.match(r.strip())]
+    for anchor in reversed(above[-4:]):
+        hits = [i for i in range(limit) if rows[i].rstrip()==anchor]
+        if hits:
+            return hits[-1]+1
+    return None
+
+def cli_region(screen,before=None):
+    """Which rows of a CLI's own screen to show, and whether it fills the screen.
+
+    Returns (start, end, hints, full) over screen.splitlines(): rows start..end
+    hold the CLI's content, hints..end its key hint rows. An inline picker sits
+    under the CLI's own rule, below transcript rows that stay readable above
+    it. A screen that names its keys in its first rows is a full page.
+
+    Without a rule, rows unchanged since the last screen with a prompt
+    (before) are transcript, and the CLI's screen starts after them."""
+    rows = screen.splitlines()
+    end = len(rows)
+    while end and not rows[end-1].strip():
+        end -= 1
+    width = max((len(r.rstrip()) for r in rows[:end]),default=0)
+    if end and not hint_row(rows[end-1]) and len(rows[end-1])-len(rows[end-1].lstrip())>width*.4:
+        # A right-aligned status line under the page, like Antigravity's
+        # "auto · Gemini 4 Neon · medium": the CLI's footer, not the page.
+        end -= 1
+        while end and not rows[end-1].strip():
+            end -= 1
+    hints = end
+    while hints and (not rows[hints-1].strip() or hint_row(rows[hints-1])):
+        hints -= 1
+    while hints<end and not rows[hints].strip():
+        hints += 1
+    filled = [i for i in range(end) if rows[i].strip()]
+    full = any(hint_row(rows[i]) for i in filled[:3])
+    start = 0
+    if not full:
+        width = max((len(r.rstrip()) for r in rows[:end]),default=0)
+        rule = next((i for i in reversed(range(hints)) if _SCREEN_RULE.match(rows[i])
+                     and len(rows[i].strip())>=.6*width),None)
+        if rule is not None:
+            start = rule+1
+        else:
+            old = before.splitlines() if before else []
+            same = next((i for i in range(min(len(old),hints)) if old[i].rstrip()!=rows[i].rstrip()),None)
+            if not same:
+                same = new_rows(screen,before,hints)
+            if same:
+                start = same
+            else:
+                full = True
+    while start<hints and not rows[start].strip():
+        start += 1
+    return start,end,hints,full
+
+
+def _styled_text(html):
+    """Decode VTE styling once for both CLI cards and transcript spans."""
+    fgs,bgs = [],[]
+    bold = italic = underline = 0
+    for m in _TOKEN.finditer(html):
+        if m[4] is not None:
+            fg = next((c for c in reversed(fgs) if c),None)
+            bg = next((c for c in reversed(bgs) if c),None)
+            yield _html.unescape(m[4]),fg,bg,bold,italic,underline
+        elif m[2] in ('b','strong'):
+            bold = max(0,bold+(-1 if m[1] else 1))
+        elif m[2] in ('i','em'):
+            italic = max(0,italic+(-1 if m[1] else 1))
+        elif m[2]=='u':
+            underline = max(0,underline+(-1 if m[1] else 1))
+        elif m[2] in ('font','span'):
+            stack,pattern = (fgs,_FONT) if m[2]=='font' else (bgs,_BG)
+            if m[1]:
+                if stack:
+                    stack.pop()
+            else:
+                found = pattern.search(m[3])
+                stack.append(found[1] if found else None)
+
+
+def screen_runs(html):
+    """The styled runs of each row of VTE's HTML export: [(text, attrs), ...].
+
+    Colors pass through normalize_color so they stay legible on Relay's dark
+    glass, and the terminal's own black background is dropped."""
+    rows,row = [],[]
+    for text,fg,bg,bold,italic,underline in _styled_text(html):
+        attrs = []
+        if fg and (ink:=normalize_color(fg)):
+            attrs.append(f'foreground="{ink}"')
+        if bg and normalize_color(bg):
+            attrs.append(f'background="{bg.lower()}"')
+        if bold:
+            attrs.append('weight="bold"')
+        if italic:
+            attrs.append('style="italic"')
+        if underline:
+            attrs.append('underline="single"')
+        for part in re.split(r'(\n)',text):
+            if part=='\n':
+                rows.append(row)
+                row = []
+            elif part:
+                row.append((part,' '.join(attrs)))
+    if row:
+        rows.append(row)
+    return rows
+
+
+def runs_markup(runs,skip=0):
+    """Pango markup for one row of runs, without its first skip characters."""
+    out = []
+    for text,attrs in runs:
+        if skip:
+            cut = min(skip,len(text))
+            text,skip = text[cut:],skip-cut
+        if not text:
+            continue
+        text = GLib.markup_escape_text(text.rstrip() if (text,attrs)==runs[-1] else text)
+        out.append(f'<span {attrs}>{text}</span>' if attrs and text else text)
+    return ''.join(out)
+
+
+_HINT_PART = re.compile(r'^(?P<key>.+?)\s+(?P<word>to|for)\s+(?P<action>.+)$',re.I)
+_KEY_NAMES = {'esc':'Esc','escape':'Esc','enter':'Enter','return':'Enter','tab':'Tab','space':'Space',
+              'shift':'Shift','ctrl':'Ctrl','alt':'Alt','backspace':'Backspace'}
+
+
+def key_names(keys):
+    """"←/→" as "← →", "esc" as "Esc", "^o" as "Ctrl O"; a lone "/" stays."""
+    if re.fullmatch(r'\^[a-z]',keys,re.I):
+        return 'Ctrl '+keys[1].upper()
+    parts = re.split(r'(?<=\S)[+/](?=\S)',keys)
+    return ' '.join(_KEY_NAMES.get(k.lower(),k.upper() if len(k)==1 and parts[0].lower() in ('ctrl','alt','shift') else k) for k in parts)
+
+
+def relay_hints(lines):
+    """Rewrite a CLI's key hints ("esc to cancel · ←/→ to adjust") in Relay's
+    hint style ("Esc  cancel     ← →  adjust"), keeping unknown parts as is."""
+    out = []
+    for line in lines:
+        for part in hint_parts(line.strip().strip('✕').strip()):
+            part = part.strip()
+            if not part:
+                continue
+            found = _HINT_PART.match(part)
+            if not found or len(found['key'])>16:
+                # Codex names keys without "to": "enter select", "←/→ tabs".
+                bare = _KEY_ACTION.match(part) and re.match(r'(\S+)\s+(.+)',part)
+                if bare and not part[:1].isdigit():
+                    action = bare[2].lower() if bare[2].replace('/',' ').istitle() else bare[2]
+                    out.append(f'{key_names(bare[1])}  {action}')
+                else:
+                    out.append(part)
+                continue
+            key = key_names(found['key'])
+            action = found['action'] if found['word'].lower()=='to' else 'for '+found['action']
+            out.append(f'{key}  {action}')
+    return '     '.join(out)
+
+
+# Keys a CLI's footer may advertise. Relay passes some straight to the CLI
+# while its chat view has the keyboard, and keeps others for itself. A hint
+# for any other key is dropped, so the footer never promises a dead key.
+_FOOTER_KEY = re.compile(r'(?P<key>shift\+tab|ctrl\+[a-z]|f(?:1[0-2]|[1-9])|[←→↑↓](?:/[←→↑↓])?|\?'
+                         r'|esc(?:ape)?|enter|return|tab|(?:hold\s+)?space)'
+                         r'\s+(?:to|for)\s+[^·)]+?(?=\s*(?:\)|·|$))',re.I)
+# Relay keeps these for itself: copy, paste, select all, cut, undo and redo.
+_RELAY_CTRL = set('acvxyz')
+_RELAY_KEYS = {'f6','f8','f9','up','down','up/down','esc to interrupt'}
+
+
+def footer_hints(footer):
+    """Split a CLI footer into what to show and the hinted keys Relay passes on.
+
+    Returns (parts, keys): (original, shown) pairs for each footer part, with
+    hints Relay can't honor removed, and key names such as 'shift+tab', 'f2',
+    'ctrl+o' or 'esc' that Relay should pass to the CLI."""
+    keys = set()
+    arrows = {'←':'left','→':'right','↑':'up','↓':'down'}
+    def keep(m):
+        key = m['key'].lower().replace('escape','esc').replace('return','enter')
+        name = '/'.join(arrows.get(k,k) for k in key.split('/')) if key[0] in arrows else key
+        if name in _RELAY_KEYS or (name=='esc' and m[0].lower().split()[-1]=='interrupt'):
+            return m[0]                  # Relay's own history, voice keys and Esc do this.
+        if (name in ('shift+tab','esc') or name[:1]=='f' and name[1:].isdigit()
+                or name.startswith('ctrl+') and name[-1] not in _RELAY_CTRL):
+            keys.add(name)
+            return m[0]
+        return ''
+    parts = []
+    for part in footer.split('   ·   ') if footer else []:
+        shown = _FOOTER_KEY.sub(keep,part)
+        shown = re.sub(r'\(\s*\)','',shown)
+        shown = re.sub(r'\s*·\s*(?:·\s*)+',' · ',shown)
+        shown = re.sub(r'^\s*·\s*|\s*·\s*$','',shown).strip()
+        if shown:
+            parts.append((part,shown))
+    return parts,keys
+
+
+def cli_title(row):
+    """Split a full page's top row into its title and its key hint, if any."""
+    found = _KEY_HINT.search(row)
+    if not found:
+        return None,None
+    return row[:found.start()].strip() or None,row[found.start():].strip()
+
+
+def prompt_ready(screen,cursor,brand):
+    # A prompt-shaped row in the transcript is not evidence that the active
+    # caret is in an editor. Unknown layouts must never drain a queued paste.
+    if not cursor or not _PROMPT.fullmatch(cursor[1].strip()):
+        return False
+    return prompt_is_empty(screen,cursor,brand)
+
+
 def prompt_is_empty(screen,cursor,brand):
+    """A visual transition may precede the caret. Sending requires prompt_ready."""
     val = prompt_value(screen,cursor)
     return val == '' or claude_suggestion(screen,cursor,brand)
 
@@ -253,6 +580,7 @@ def finished_turn(screen):
 
 def parse_screen(text,cursor=None):
     """Separate transcript, pinned CLI footer, and active thinking metadata."""
+    text,cursor = particle_frame(text,cursor)
     text,cursor = prompt_frame(text,cursor)
     lines = text.rstrip().splitlines()
     row,value = prompt_row(text,cursor)
@@ -338,7 +666,7 @@ def input_field(screen,cursor):
         if _PROMPT.fullmatch(rows[i].strip()):
             field = [rows[i].strip()]
             for line in rows[i+1:]:
-                if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()):
+                if _RULE.fullmatch(line.strip()) or _FOOTER.match(line.strip()) or voice_control_row(line):
                     break
                 field.append(line.rstrip())
             return '\n'.join(field).rstrip()
@@ -511,9 +839,8 @@ def line_styles(markup,spans=None):
     """Extract per-line foreground colors and non-default background markers from VTE HTML."""
     fg_out = {}
     bg_out = set()
-    fgs,bgs = [],[]
     chars,fg_counts,bg_chars,total_chars = [],{},0,0
-    bold = italic = offset = 0
+    offset = 0
     ranges = []
 
     def finish():
@@ -541,46 +868,26 @@ def line_styles(markup,spans=None):
         fg_counts.clear()
         bg_chars = total_chars = 0
 
-    for m in _TOKEN.finditer(markup):
-        if m[4] is not None:
-            fg = next((c for c in reversed(fgs) if c),None)
-            bg = next((c for c in reversed(bgs) if c),None)
-            for part in re.split(r'(\n)',_html.unescape(m[4])):
-                if part=='\n':
-                    finish()
-                    continue
-                chars.append(part)
-                if spans is not None and part.strip():
-                    if bold:
-                        ranges.append((offset,offset+len(part),'bold'))
-                    if italic:
-                        ranges.append((offset,offset+len(part),'italic'))
-                    if fg and (ink:=normalize_color(fg)):
-                        ranges.append((offset,offset+len(part),ink))
-                offset += len(part)
-                weight = sum(1 for c in part if not c.isspace())
-                if weight:
-                    fg_counts[fg] = fg_counts.get(fg,0)+weight
-                    total_chars += weight
-                    if bg and bg.lower() not in ('#111111','#000000'):
-                        bg_chars += weight
-        elif m[2] in ('b','strong'):
-            bold = max(0,bold+(-1 if m[1] else 1))
-        elif m[2] in ('i','em'):
-            italic = max(0,italic+(-1 if m[1] else 1))
-        elif m[2] in ('font','span'):
-            if m[1]:
-                if m[2]=='font' and fgs:
-                    fgs.pop()
-                elif m[2]=='span' and bgs:
-                    bgs.pop()
-            else:
-                if m[2]=='font':
-                    found = _FONT.search(m[3])
-                    fgs.append(found[1] if found else None)
-                else:
-                    found = _BG.search(m[3])
-                    bgs.append(found[1] if found else None)
+    for text,fg,bg,bold,italic,underline in _styled_text(markup):
+        for part in re.split(r'(\n)',text):
+            if part=='\n':
+                finish()
+                continue
+            chars.append(part)
+            if spans is not None and part.strip():
+                if bold:
+                    ranges.append((offset,offset+len(part),'bold'))
+                if italic:
+                    ranges.append((offset,offset+len(part),'italic'))
+                if fg and (ink:=normalize_color(fg)):
+                    ranges.append((offset,offset+len(part),ink))
+            offset += len(part)
+            weight = sum(1 for c in part if not c.isspace())
+            if weight:
+                fg_counts[fg] = fg_counts.get(fg,0)+weight
+                total_chars += weight
+                if bg and bg.lower() not in ('#111111','#000000'):
+                    bg_chars += weight
     finish()
     return fg_out,bg_out
 

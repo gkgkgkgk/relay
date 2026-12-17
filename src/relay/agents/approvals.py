@@ -17,7 +17,7 @@ _OPTION = re.compile(rf'^\s*(?:([{_MARKERS}])\s*)?(\d{{1,2}})[.)]\s+(\S.*?)\s*$'
 _CURSOR_OPT = re.compile(rf'^(\s*)([{_MARKERS}])\s+(\S.*?)\s*$')
 _CHECKBOX = re.compile(r'^(?:\[([ xX✓✔●•])\]|([☐☑✓◯◉]))\s+(.*)$')
 _HINT = re.compile(r'\s*\((?:esc|y|n|a|p|enter|shift\+tab|tab)[^)]*\)\s*$', re.I)
-_CHROME = re.compile(r'^[\s─━═╭╰╮╯┌└┐┘╔╗╚╝│┃|]*$')
+_CHROME = re.compile(r'^[\s─━═▔▁╭╰╮╯┌└┐┘╔╗╚╝│┃|]*$')
 _FRAME = re.compile(r'^[│┃║|]\s?|\s?[│┃║|]$')
 _NAV_HINT = re.compile(r'(?:↑/↓|↑↓|enter\s+(?:to\s+)?(?:select|confirm|submit)|space\s+to\s+toggle|esc\s+(?:to\s+)?(?:cancel|go\s+back)|tab\s+to\s+switch)', re.I)
 _FREE_TEXT = re.compile(r'^(?:other\b|type\s+(?:something|here|your|a\s+custom)|custom\b|enter\s+custom)', re.I)
@@ -140,7 +140,7 @@ def _extract_header(lines, raw, first):
     top = None
     for i in range((q if q is not None else first) - 1, window_start - 1, -1):
         mark = raw[i].strip()[:1]
-        if mark in ('╭', '┌', '╔') or (mark in ('─', '━', '═') and _CHROME.match(raw[i])):
+        if mark in ('╭', '┌', '╔') or (mark in ('─', '━', '═', '▔') and _CHROME.match(raw[i])):
             top = i
             break
     def text(a, b):
@@ -148,6 +148,9 @@ def _extract_header(lines, raw, first):
     if q is None:
         inside = text(top + 1 if top is not None else max(window_start, first - 6), first)
         question, context = (inside[-1] if inside else ''), inside[:-1]
+        if top is not None and raw[top].strip()[:1]=='▔' and len(inside)>1:
+            # Claude's pickers open with a title, then a line about it.
+            question, context = inside[0], inside[1:]
     else:
         question = lines[q].strip()
         # Claude puts the command above the question, Codex between it and the options.
@@ -192,7 +195,8 @@ def _parse_numbered(lines, raw, tail, offset):
         end = block[n + 1][0] if n + 1 < len(block) else min(len(tail), i + 2)
         for extra in tail[i + 1:end]:
             if (extra.strip() and not _CHROME.match(extra) and not _NAV_HINT.search(extra)
-                    and extra.startswith('   ') and not _OPTION.match(extra)):
+                    and extra.startswith('   ') and not _OPTION.match(extra)
+                    and not extra.strip().startswith('▸')):
                 raw_label += ' ' + extra.strip()
             else:
                 break
@@ -287,6 +291,10 @@ def parse_slash(screen, cursor=None, bg_lines=None, colors=None):
             return None
         row = next((i for i in range(len(lines) - 1, -1, -1)
                     if lines[i].strip() == target and _PROMPT_LINE.match(lines[i])), None)
+        if row is None:
+            # The caret is on another row, like a CLI page's search field. A
+            # "❯ /help" higher up is the transcript's echo, not a palette.
+            return None
     if row is None:
         for i in range(len(lines) - 1, -1, -1):
             if _PROMPT_LINE.match(lines[i]):

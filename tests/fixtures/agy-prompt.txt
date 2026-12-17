@@ -1,0 +1,31 @@
+
+[user@host:  ~/Code/Relay]$ agy
+
+      ▄▀▀▄        Antigravity CLI 1.5.29
+     ▀▀▀▀▀▀       user@example.com  (Google AI Pro)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     ~/Code/Relay
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                            auto · Gemini 4 Neon · medium
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

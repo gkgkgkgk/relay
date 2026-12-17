@@ -1,15 +1,17 @@
 """Read local usage and rate-limit data across Claude Code, Codex and Antigravity.
 
-Strictly read-only and local: no network calls, no provider credentials read.
+Provider data is read-only. Relay caches numeric Antigravity quota readings locally.
 Schema changes or missing files degrade gracefully to partial stats.
 """
 from contextlib import closing
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import tempfile
 import time
 
 from relay.data import chats
@@ -21,6 +23,8 @@ class Meter:
     percent: float
     reset_text: str = ''
     severity: str = 'normal'  # normal | warn | crit
+    # The window reset after this reading, so the percentage no longer applies.
+    stale: bool = False
 
     def percent_labels(self):
         # Avoid implying a reset or exhaustion just because a value rounded.
@@ -43,7 +47,6 @@ class HarnessUsage:
     plan: str = ''
     note: str = ''
     live_tabs: int = 0
-    live_notes: list = field(default_factory=list)
 
 
 def format_count(n):
@@ -94,6 +97,13 @@ def _severity(pct):
     return 'normal'
 
 
+def _meter(label, pct, reset_ts, now):
+    """A quota meter. A reading taken before its window reset is marked stale."""
+    if reset_ts and reset_ts <= now:
+        return Meter(label, pct, 'Reset since this reading', 'normal', True)
+    return Meter(label, pct, format_reset(reset_ts, now), _severity(pct))
+
+
 def _window_label(minutes):
     if not minutes:
         return 'Window'
@@ -126,7 +136,7 @@ def read_claude(home=None, now=None):
                     val = five.get('utilization')
                 if val is not None:
                     pct = float(val)
-                    usage.meters.append(Meter('5-hour session', pct, format_reset(_parse_iso(five.get('resets_at')), now), _severity(pct)))
+                    usage.meters.append(_meter('5-hour session', pct, _parse_iso(five.get('resets_at')), now))
             seven = util.get('seven_day')
             if isinstance(seven, dict):
                 val = seven.get('utilization_precise')
@@ -134,7 +144,7 @@ def read_claude(home=None, now=None):
                     val = seven.get('utilization')
                 if val is not None:
                     pct = float(val)
-                    usage.meters.append(Meter('7-day window', pct, format_reset(_parse_iso(seven.get('resets_at')), now), _severity(pct)))
+                    usage.meters.append(_meter('7-day window', pct, _parse_iso(seven.get('resets_at')), now))
             extra = util.get('extra_usage')
             if isinstance(extra, dict) and extra.get('is_enabled'):
                 used = extra.get('used_credits') or 0
@@ -218,7 +228,7 @@ def read_claude(home=None, now=None):
                 for v in mu.values() if isinstance(v, dict)
             )
             if total:
-                usage.total_label = f'{format_count(total)} cached total'
+                usage.total_label = f'{format_count(total)} tokens all time'
         except (OSError, ValueError, TypeError):
             pass
     return usage
@@ -268,7 +278,7 @@ def read_codex(home=None, now=None):
                     if isinstance(bucket, dict) and bucket.get('used_percent') is not None:
                         pct = float(bucket['used_percent'])
                         label = _window_label(bucket.get('window_minutes'))
-                        usage.meters.append(Meter(label, pct, format_reset(bucket.get('resets_at'), now), _severity(pct)))
+                        usage.meters.append(_meter(label, pct, bucket.get('resets_at'), now))
                 if found_ts:
                     age_m = max(0, int((now - found_ts) // 60))
                     usage.note = (f'Limits synced {age_m}m ago' if age_m < 60
@@ -302,7 +312,102 @@ def read_codex(home=None, now=None):
     return usage
 
 
-def read_agy(home=None, now=None):
+# Antigravity shows quota only in its status line, and only with the opt-in
+# Usage Indicators setting: a bar glyph, the percentage *remaining* and an
+# optional time to reset, such as "▄ 43%(3d)".
+_AGY_QUOTA = re.compile(r'([▁▂▃▄▅▆▇█])\s?(\d{1,3})%(?:\((\d+[dhms](?:\s?\d+[hms]){0,2})\))?')
+_AGY_MODEL = re.compile(r'(?:gemini|claude|gpt|gemma)(?:[ -](?:\d+(?:\.\d+)?|neon|flash|pro|lite|opus|sonnet|haiku|preview)){1,5}', re.I)
+_DURATION = re.compile(r'(\d+)\s?([dhms])')
+_AGY_EXHAUSTED = re.compile(r'^E(\d\d)(\d\d) (\d\d):(\d\d):(\d\d)\.\d+ .*?quota reached.*?Resets in ((?:\d+[hms])+)', re.I)
+_AGY_ENABLE = ("Turn on Model quota and Quota reset time under Usage Indicators "
+               "in Antigravity's /config to see its quota here.")
+
+
+def _seconds(text):
+    units = {'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+    return sum(int(n) * units[u] for n, u in _DURATION.findall(text or ''))
+
+
+def agy_quota(footer, now=None, previous=None):
+    """Read an Antigravity status line into a reading, or None.
+
+    Returns remaining percent, seconds to reset (None if not shown), model name
+    and the time of the reading."""
+    if not footer:
+        return None
+    found = _AGY_QUOTA.search(footer)
+    if not found:
+        return None
+    remaining = int(found.group(2))
+    if remaining>100:
+        return None
+    reset = _seconds(found.group(3)) if found.group(3) else None
+    parts = [p.strip() for p in re.split(r'\s+·\s+', footer)]
+    model = next((p for p in parts if _AGY_MODEL.fullmatch(p)), '')
+    if previous and (previous['remaining'],previous['reset'],previous['model'])==(remaining,reset,model):
+        return previous
+    return {'remaining': remaining, 'reset': reset, 'model': model,
+            'seen': time.time() if now is None else now}
+
+
+def _state_file():
+    return Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'relay' / 'agy-quota.json'
+
+
+def _remember_agy(reading):
+    path = _state_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as tmp:
+            json.dump(reading,tmp)
+        os.replace(tmp.name,path)
+    except OSError:
+        pass
+
+
+def _remembered_agy():
+    try:
+        data = json.loads(_state_file().read_text())
+        if (isinstance(data,dict) and type(data.get('remaining')) is int and 0<=data['remaining']<=100
+                and isinstance(data.get('seen'),(int,float)) and 0<data['seen']<1e11
+                and (data.get('reset') is None or type(data['reset']) is int and 0<=data['reset']<1e9)):
+            model = data.get('model')
+            return dict(remaining=data['remaining'],seen=data['seen'],reset=data.get('reset'),
+                        model=model if isinstance(model,str) and _AGY_MODEL.fullmatch(model) else '')
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _agy_exhausted(root, now):
+    """The reset time of a quota error in Antigravity's newest logs, if still ahead."""
+    logs = sorted((root / 'log').glob('cli-*.log'))[-3:]
+    for path in reversed(logs):
+        try:
+            date = datetime.strptime(path.name[4:12], '%Y%m%d')
+            size = path.stat().st_size
+            with path.open('rb') as f:
+                f.seek(max(0, size - 512_000))
+                lines = f.read().decode(errors='replace').splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in reversed(lines):
+            found = _AGY_EXHAUSTED.match(line)
+            if not found:
+                continue
+            month, day, hh, mm, ss = (int(found.group(i)) for i in range(1, 6))
+            year = date.year + (1 if month < date.month else 0)
+            try:
+                at = datetime(year, month, day, hh, mm, ss).timestamp()
+            except ValueError:
+                return None
+            reset = at + _seconds(found.group(6))
+            if at<=now<reset:
+                return at,reset
+    return None
+
+
+def read_agy(home=None, now=None, readings=()):
     home = home or Path.home()
     now = time.time() if now is None else now
     root = home / '.gemini/antigravity-cli'
@@ -336,28 +441,58 @@ def read_agy(home=None, now=None):
             pass
     else:
         usage.today_label = 'No local history found'
+
+    # Observation time belongs to the CLI update, never the Usage button.
+    live = max(filter(None,readings),key=lambda r:r['seen'],default=None)
+    reading = _remembered_agy()
+    if live and (not reading or live['seen']>reading['seen']):
+        _remember_agy(live)
+        reading = live
+    source = ''
+    if reading:
+        used = 100 - float(reading['remaining'])
+        label = f"{reading['model']} quota" if reading.get('model') else 'Model quota'
+        reset_ts = reading['seen'] + reading['reset'] if reading.get('reset') is not None else None
+        meter = _meter(label, used, reset_ts, now)
+        if reset_ts and not meter.stale and reading['reset'] >= 86400:
+            # Antigravity rounds a long reset to whole days. Don't imply a clock time.
+            meter = Meter(meter.label, meter.percent, f'resets in about {max(1, round((reset_ts - now) / 86400))}d',
+                          meter.severity)
+        usage.meters.append(meter)
+        if reading==live and now-reading['seen']<60:
+            source = 'Quota from an open Antigravity tab'
+        else:
+            age_m = max(0, int((now - reading['seen']) // 60))
+            ago = (f'{age_m}m ago' if age_m < 60 else f'{age_m // 60}h ago' if age_m < 1440
+                   else f'{age_m // 1440}d ago')
+            source = f'Quota last seen {ago} in an Antigravity tab'
+    exhausted = _agy_exhausted(root, now)
+    if exhausted and (not reading or exhausted[0]>reading['seen']):
+        usage.meters[:] = [Meter('Model quota', 100., format_reset(exhausted[1], now), 'crit')]
+        source = 'Quota reached, from Antigravity’s log'
+    if not usage.meters:
+        source = _AGY_ENABLE
+    # The how-to stands on its own line; a source reads as part of the note.
+    usage.note = ('\n' if source == _AGY_ENABLE else ' · ').join(filter(None, (source, usage.note)))
     return usage
 
 
 def collect(live_sessions=(), home=None, now=None):
     """Collect unified usage across all supported harnesses plus live Relay tabs."""
     items = {}
+    readings = {}
+    for s in live_sessions:
+        brand = getattr(s, 'brand', None)
+        if brand and brand.provider in ('claude', 'codex', 'agy'):
+            readings.setdefault(brand.provider, []).append(getattr(s,'quota_reading',None))
     for provider,name,read in (('claude','Claude Code',read_claude),('codex','Codex',read_codex),
                                ('agy','Antigravity',read_agy)):
         try:
-            card = read(home,now)
+            card = (read(home, now, readings.get('agy', ())) if provider == 'agy' else read(home, now))
         except (OSError,ValueError,TypeError,AttributeError,KeyError,OverflowError,sqlite3.Error):
             card = HarnessUsage(provider,name,note='Local usage data unavailable')
         if not (card.meters or card.note or card.today_label or card.total_label):
             card.note = 'No local usage data found'
+        card.live_tabs = len(readings.get(provider, ()))
         items[provider] = card
-    for s in live_sessions:
-        brand = getattr(s, 'brand', None)
-        if not brand or brand.provider not in items:
-            continue
-        card = items[brand.provider]
-        card.live_tabs += 1
-        footer = getattr(s, 'last_footer_text', '') or ''
-        if footer and footer not in card.live_notes:
-            card.live_notes.append(footer)
     return [items['claude'], items['codex'], items['agy']]

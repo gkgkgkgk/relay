@@ -1,0 +1,2 @@
+# VTE captures preserve trailing columns and blank rows for cursor alignment.
+tests/fixtures/* whitespace=-blank-at-eol,-blank-at-eof

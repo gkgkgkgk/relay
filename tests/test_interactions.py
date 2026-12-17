@@ -17,6 +17,41 @@ from relay.data import usage
 
 
 class InteractionTests(unittest.TestCase):
+    def test_review_escape_verifies_end_before_clearing_and_restores_even_on_timeout(self):
+        for partial in (False,True):
+            draft = Gtk.TextBuffer()
+            s = NS(leaving_input=False,inserted='abcdef',draft=draft,term=Mock(),
+                   direct='input',screen=Mock(return_value='› abcdef'),agent_active=lambda:True,
+                   cursor_line=Mock(return_value=(5,'› abcdef')),brand=parsing.BRANDS['codex'])
+            w = NS(active=s,sessions=[s],composer=Mock(session=s),notice=Mock())
+            with patch.object(GLib,'timeout_add') as timer,patch.object(GLib,'get_monotonic_time',return_value=1) as clock:
+                Project.leave_input(w)
+                s.term.feed_child.assert_called_once_with(b'\x1b[F')
+                check = timer.call_args.args[1]
+                self.assertTrue(check())
+                self.assertEqual(s.term.feed_child.call_count,1)
+                s.cursor_line.return_value = (8,'› abcdef')
+                self.assertTrue(check())
+                s.term.feed_child.assert_called_with(b'\x7f'*6)
+                s.screen.return_value = '› def' if partial else '› '
+                s.cursor_line.return_value = (2,s.screen.return_value)
+                clock.return_value = 2_000_000
+                self.assertFalse(check())
+                self.assertEqual(draft.get_text(*draft.get_bounds(),True),'abcdef')
+                self.assertEqual(s.direct,'input' if partial else None)
+
+    def test_review_preserves_edits_around_a_paste_chip(self):
+        s = NS(leaving_input=False,inserted='first\nsecond',draft=Gtk.TextBuffer(),term=Mock(),
+               direct='input',screen=Mock(return_value='› [Pasted text +2 lines] plus'),agent_active=lambda:True,
+               cursor_line=Mock(return_value=(29,'› [Pasted text +2 lines] plus')),brand=parsing.BRANDS['codex'])
+        w = NS(active=s,sessions=[s],composer=Mock(session=s),notice=Mock())
+        with patch.object(GLib,'timeout_add') as timer:
+            Project.leave_input(w)
+            s.screen.return_value = '› '
+            s.cursor_line.return_value = (2,'› ')
+            timer.call_args.args[1]()
+            self.assertEqual(s.draft.get_text(*s.draft.get_bounds(),True),'first\nsecond plus')
+
     def test_native_voice_only_follows_live_call_controls(self):
         from relay.agents.activity import voice_status
         self.assertEqual(voice_status('codex','› \n  voice ● listen    f9 mute   /voice stop'),'Listening')
@@ -175,7 +210,9 @@ class InteractionTests(unittest.TestCase):
             voice.cancelled = True
             with patch.object(GLib,'idle_add'):
                 voice.capture(proc,None)
-            return tuple(voice.levels)
+            indices = [i for i,_ in voice.levels]
+            self.assertEqual(indices,list(range(indices[0],indices[0]+len(indices))))
+            return tuple(v for _,v in voice.levels)
         signal = replay(1600)
         self.assertEqual(signal,replay(411))
         self.assertGreater(max(signal),.5)
@@ -332,7 +369,7 @@ class InteractionTests(unittest.TestCase):
         self.assertFalse(parsing.echoed(screen,cursor,'Leave'))
         self.assertFalse(parsing.prompt_is_empty('❯    ( >< )',(2,'❯    ( >< )'),parsing.BRANDS['claude']))
 
-    def test_cli_owned_screen_is_handed_to_the_terminal(self):
+    def test_cli_owned_screen_is_recognized(self):
         # Real Claude Code frames captured from VTE: /buddy's picker, then the prompt after Esc.
         fixtures = Path(__file__).parent/'fixtures'
         claude = parsing.BRANDS['claude']

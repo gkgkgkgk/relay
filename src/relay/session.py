@@ -46,8 +46,6 @@ class Session:
         self.read_family = 1
         self.direct = None
         # The CLI is showing its own interactive screen in the real terminal.
-        self.native = False
-        self.native_check = None
         self.scrollback = parsing.Scrollback()
         self.colors = {}
         self.ansi = {}
@@ -62,11 +60,14 @@ class Session:
         self.queue_paused = False
         self.sending = False
         self.queue_after = 0
+        # What Relay last put in the CLI's input, to restore on Esc.
+        self.inserted = ''
+        self.leaving_input = False
         self.navigating = False
         self.confirmed = None
         self.approval_key = None
         self.last_stop_at = 0
-        self.last_footer_text = ''
+        self.quota_reading = None
         self.thread = None
         self.unread = False
         self.settle = None
@@ -180,25 +181,6 @@ class Session:
         if voice_status(self.brand.provider,screen)=='Muted':
             self.send_voice('unmute',automatic=True)
 
-    def check_native(self):
-        """Return to the live view once the CLI's prompt is back for two frames."""
-        if self.native_check is not None:
-            return
-        seen = []
-        def check():
-            back = not (self.agent_active() and parsing.cli_owns_screen(
-                self.screen(),self.cursor_line(),self.brand))
-            if back and not seen:
-                seen.append(True)
-                return True
-            self.native_check = None
-            if back and self.native:
-                self.native = False
-                if self in self.window.sessions:
-                    self.window.restore_agent()
-            return False
-        self.native_check = GLib.timeout_add(160,check)
-
     def cursor_line(self):
         t = self.term
         col,row = t.get_cursor_position()
@@ -267,9 +249,6 @@ class Session:
         if self.brand:
             if self.call_pending or self.call:
                 self.check_voice_soon()
-            if self.native:
-                self.check_native()
-                return
             if (self.window.active is not self or not self.window.composer) and not self.direct:
                 screen = t.get_text_format(Vte.Format.TEXT) or ''
                 if self.state!='approval' and not antigravity.needs_terminal(screen):
@@ -422,9 +401,6 @@ class Session:
                 state = 'approval' if agent=='Antigravity' and antigravity.needs_terminal(screen) else infer(screen)
         if not agent or self.name!=old[0]:
             self.voice_call = VoiceCall()
-            self.native = False
-        elif self.native:
-            self.check_native()
         if agent and self.brand and self.brand.provider in VOICE_KEYS:
             self.voice_call.observe(self.brand.provider,screen,time.monotonic(),
                                     not at_bottom or self.direct or state=='approval')
@@ -447,7 +423,7 @@ class Session:
             pass
         if self.name!=old[0]:
             self.thread = None
-            self.last_footer_text = ''
+            self.quota_reading = None
             self.colors.clear()
             self.ansi.clear()
             self.bg_lines.clear()

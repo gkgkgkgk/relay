@@ -1,5 +1,6 @@
 """The Relay application and its project windows."""
 import math
+import re
 import os
 from pathlib import Path
 import shlex
@@ -36,6 +37,26 @@ KEYS = {
     'r': ('Rename tab', 'rename'), 'c': ('Copy', 'copy'), 'v': ('Paste', 'paste'),
     'f': ('Find in terminal','find'), 'h': ('Keyboard shortcuts', 'help'),
 }
+
+
+def footer_key(key,mods):
+    """The footer_hints name of a key press, or None."""
+    ctrl = mods & Gdk.ModifierType.CONTROL_MASK
+    shift = mods & Gdk.ModifierType.SHIFT_MASK
+    if mods & Gdk.ModifierType.ALT_MASK:
+        return None
+    if key==Gdk.KEY_ISO_Left_Tab or key==Gdk.KEY_Tab and shift and not ctrl:
+        return 'shift+tab'
+    if shift:
+        return None
+    name = Gdk.keyval_name(key) or ''
+    if ctrl:
+        return f'ctrl+{name.lower()}' if len(name)==1 and name.isalpha() else None
+    if name=='Escape':
+        return 'esc'
+    if name[:1]=='F' and name[1:].isdigit() and 1<=int(name[1:])<=12:
+        return name.lower()
+    return None
 
 
 class Project(Gtk.ApplicationWindow):
@@ -294,6 +315,8 @@ class Project(Gtk.ApplicationWindow):
                     session.term.feed_child(b'\x03')
                 return True
             if self.active.direct:
+                if self.active.leaving_input:
+                    return True
                 if not self.active.agent_active():
                     self.active.direct = None
                     self.app.poll()
@@ -340,6 +363,9 @@ class Project(Gtk.ApplicationWindow):
                                 if any(o.number==num for o in menu.options):
                                     self.answer(self.active,num,menu.signature,toggle=menu.multi)
                                     return True
+                elif self.active.direct=='input' and key==Gdk.KEY_Escape and not ctrl:
+                    self.leave_input()
+                    return True
                 elif self.active.direct=='slash':
                     if not ctrl and not (mods & Gdk.ModifierType.ALT_MASK):
                         direct_map = {
@@ -371,6 +397,14 @@ class Project(Gtk.ApplicationWindow):
                     return True
             if ctrl and shift and k in ('D','d'):
                 self.composer.voice.toggle()
+                return True
+            # Keys the CLI's footer advertises go straight to the CLI, so its
+            # hints keep working: Shift Tab cycles modes, F2 opens warnings.
+            hinted = footer_key(key,mods)
+            if hinted and controller and (
+                    hinted in self.composer.footer_keys and (hinted!='esc' or self.active.state!='working')
+                    or hinted=='shift+tab' and provider in ('claude','agy')):
+                controller.forward(self.active.term)
                 return True
             if (not ctrl and not shift and not (mods & Gdk.ModifierType.ALT_MASK)
                     and key in (Gdk.KEY_Up,Gdk.KEY_Down) and self.composer.editor.has_focus()):
@@ -622,7 +656,7 @@ class Project(Gtk.ApplicationWindow):
         wrap.target,wrap.liquid = b,liquid
         return wrap
 
-    def approval_card(self,s,compact=False,menu=None):
+    def approval_card(self,s,compact=False,menu=None,header=None):
         """One interactive card everywhere: chat approvals/choices/forms, Attention and sidebar."""
         if menu is None:
             if s.state!='approval' or not s.pid or not s.brand:
@@ -638,15 +672,18 @@ class Project(Gtk.ApplicationWindow):
         if menu.tabs and not compact:
             tbar = label(menu.tabs,'form-tabs')
             card.append(tbar)
-        question = menu.question or ('Choose an option' if menu.kind!='approval' else 'Approval requested')
-        tip = (menu.context+'\n\n' if menu.context else '')+question
+        # The chat's card may title a picker from what changed on screen;
+        # answers still go by the menu's own signature.
+        question,context = header or (menu.question,menu.context)
+        question = question or ('Choose an option' if menu.kind!='approval' else 'Approval requested')
+        tip = (context+'\n\n' if context else '')+question
         q = label(question,'approval-question',tooltip_text=tip)
         if not compact:
             q.set_wrap(True)
             q.set_ellipsize(Pango.EllipsizeMode.NONE)
         card.append(q)
-        if menu.context and not compact:
-            detail = Gtk.Label(label=menu.context,xalign=0,wrap=True,selectable=True,
+        if context and not compact:
+            detail = Gtk.Label(label=context,xalign=0,wrap=True,selectable=True,
                                wrap_mode=Pango.WrapMode.WORD_CHAR,max_width_chars=90)
             detail.add_css_class('approval-context')
             card.append(Gtk.ScrolledWindow(child=detail,propagate_natural_height=True,
@@ -1761,30 +1798,9 @@ class Project(Gtk.ApplicationWindow):
         if self.composer:
             self.composer.focus_input()
 
-    def cli_screen(self,s):
-        """Hand an unfamiliar CLI screen its own keys if it is still showing shortly."""
-        if s.native_check is not None:
-            return
-        def check():
-            s.native_check = None
-            view = self.composer
-            if (s.native or s is not self.active or not view or view.session is not s
-                    or not s.agent_active()
-                    or not parsing.cli_owns_screen(s.screen(),s.cursor_line(),s.brand)):
-                if view and view.session is s:
-                    view.changed()
-                return False
-            s.native = True
-            s.direct = None
-            self.dismiss_compose()
-            self.notice(f'{s.brand.name} opened its own screen. Keys go straight to it until its prompt returns.')
-            s.check_native()
-            return False
-        s.native_check = GLib.timeout_add(350,check)
-
     def restore_agent(self):
         s = self.active
-        if (s and s in self.sessions and s.brand and not s.native and not self.composer
+        if (s and s in self.sessions and s.brand and not self.composer
                 and not self.reader and self.switch_results is None and self.action_list is None
                 and not self.action_request):
             self.composer = live_view.LiveView(s,self,True)
@@ -1810,7 +1826,7 @@ class Project(Gtk.ApplicationWindow):
         except (OSError,ValueError,IndexError):
             return False
         screen = self.visible_text()
-        if not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand):
+        if not parsing.prompt_ready(screen,s.cursor_line(),s.brand):
             return False
         self.composer.slash_grace = GLib.get_monotonic_time()+600000
         self.composer.show_panel('slash','› /',(3,'› /'))
@@ -1824,14 +1840,89 @@ class Project(Gtk.ApplicationWindow):
         screen,cursor = parsing.prompt_frame(s.screen(),s.cursor_line())
         menu = self.composer.current_slash
         query = menu.query if menu else ''
+        # A CLI may complete the command and leave a space after it (agy does).
+        typed = cursor[0]-2 if cursor else -1
         if (query and len(query)<=64 and query.isascii()
                 and all(c.isalnum() or c in '/-_.' for c in query)
-                and cursor[0]==len(query)+2 and cursor[1].strip()[:1] in ('❯','›','>')
+                and len(query)<=typed<=len(query)+2 and cursor[1].strip()[:1] in ('❯','›','>')
                 and cursor[1].strip()[1:].strip()==query):
-            s.term.feed_child(b'\x7f'*len(query))
+            s.term.feed_child(b'\x7f'*typed)
         else:
             s.term.feed_child(approvals.ESC)
         self.composer.slash_grace = 0
+
+    def leave_input(self):
+        """Esc while reviewing the CLI's input: move that text back into the
+        Relay draft and clear it in the CLI, then return to the chat."""
+        s,view = self.active,self.composer
+        if s.leaving_input:
+            return
+        screen,cursor = parsing.prompt_frame(s.screen(),s.cursor_line())
+        original = parsing.input_field(screen,cursor)
+        lines = original.split('\n')
+        lines[0] = re.sub(r'^[❯›>]\s?','',lines[0].strip())
+        lines[1:] = [l[2:] if l.startswith('  ') else l for l in lines[1:]]
+        text = '\n'.join(lines).rstrip()
+        restore = parsing._PASTE_CHIP.sub(lambda _:s.inserted,text,count=1) if s.inserted else text
+        if not text:
+            s.direct = None
+            view.changed()
+            return
+        if not s.agent_active() or approvals.parse(screen):
+            return
+        def at_end(pos):
+            last = original.split('\n')[-1]
+            width = sum(0 if GLib.unichar_iszerowidth(c) else 2 if GLib.unichar_iswide(c) else 1 for c in last)
+            return pos and pos[1].rstrip()==last and pos[0]==width
+
+        def recover():
+            draft = s.draft.get_text(*s.draft.get_bounds(),True)
+            if draft!=restore:
+                s.draft.set_text(draft+'\n'+restore if draft else restore)
+            s.inserted = ''
+
+        # End is harmless if the harness ignores it. Verify the caret before
+        # deleting anything, and keep a snapshot even if deletion stalls.
+        clearing = at_end(cursor)
+        s.leaving_input = True
+        s.term.feed_child(b'\x7f'*len(text) if clearing else b'\x1b[F')
+        deadline = GLib.get_monotonic_time()+700000
+        def check():
+            nonlocal clearing,deadline
+            if s not in self.sessions or not s.agent_active():
+                s.leaving_input = False
+                if clearing:
+                    recover()
+                return False
+            frame,pos = parsing.prompt_frame(s.screen(),s.cursor_line())
+            # A cursor at column two in real text can look like a Claude hint.
+            # Only an actually cleared prompt confirms removal.
+            if clearing and parsing.prompt_value(frame,pos)=='' and not approvals.parse(frame):
+                s.leaving_input = False
+                recover()
+                s.direct = None
+                v = self.composer
+                if v and v.session is s:
+                    v.show_panel(None,frame,pos)
+                    v.editor.grab_focus()
+                    v.changed()
+                return False
+            if (not clearing and s.direct=='input' and at_end(pos) and not approvals.parse(frame)
+                    and parsing.input_field(frame,pos)==original):
+                clearing = True
+                s.term.feed_child(b'\x7f'*len(text))
+                deadline = GLib.get_monotonic_time()+700000
+                return True
+            if GLib.get_monotonic_time()<deadline:
+                return True
+            s.leaving_input = False
+            if clearing:
+                recover()
+                self.notice('Draft saved. Check the remaining CLI input before sending.')
+            else:
+                self.notice('Input unchanged. Move to the end of the draft and press Escape again.')
+            return False
+        GLib.timeout_add(40,check)
 
     def navigate_history(self,up):
         s = self.active
@@ -1892,7 +1983,7 @@ class Project(Gtk.ApplicationWindow):
             self.notice('Voice controls changed. Check the current call status.')
             return
         if action=='start' and (s.draft.get_char_count() or s.dropped or view.attachments.pending
-                                or not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand)):
+                                or not parsing.prompt_ready(screen,s.cursor_line(),s.brand)):
             self.notice('Start a voice call with an empty prompt.')
             return
         # Only forward the requested key to the verified foreground process.
@@ -1943,7 +2034,7 @@ class Project(Gtk.ApplicationWindow):
         if view and (view.voice.state or view.session is not s):
             return
         screen = s.screen()
-        if approvals.parse(screen) or not parsing.prompt_is_empty(screen,s.cursor_line(),s.brand):
+        if approvals.parse(screen) or not parsing.prompt_ready(screen,s.cursor_line(),s.brand):
             return
         item = s.queue[0]
         self._submit_payload(view,s,item['text'],item['payload'],item['refs'],from_queue=item)
@@ -1993,7 +2084,12 @@ class Project(Gtk.ApplicationWindow):
             self.notice('Agent changed. Your draft is saved.')
             return
         working = session.state=='working' or infer(screen)=='working'
-        if working or session.queue:
+        # A CLI still starting up, or between redraws, has no prompt yet.
+        # Hold the message and send it the moment the prompt is there.
+        starting = (not working and parsing.prompt_row(screen,session.cursor_line())[0] is None
+                    and not approvals.parse(screen)
+                    and not parsing.cli_owns_screen(screen,session.cursor_line(),session.brand))
+        if working or starting or session.queue:
             # Queue message while the agent is busy so the user can keep writing or cancel it.
             refs = list(session.dropped)
             # Dropped paths belong to the user. Clipboard files are owned by the
@@ -2014,7 +2110,9 @@ class Project(Gtk.ApplicationWindow):
             })
             view.render_queue()
             view.editor.grab_focus()
-            self.notice('Queue paused.' if session.queue_paused else 'Queued · will send when the agent finishes.')
+            self.notice('Queue paused.' if session.queue_paused else
+                        f'Queued · will send when {session.brand.name} is ready.' if starting and not working else
+                        'Queued · will send when the agent finishes.')
             return
         refs = list(session.dropped)
         self._submit_payload(view,session,raw_text,value,refs)
@@ -2065,6 +2163,7 @@ class Project(Gtk.ApplicationWindow):
                     v.editor.grab_focus()
                     v.pulse_sent()
                 if not sent:
+                    session.inserted = raw_text
                     v.show_panel('input',session.screen(),session.cursor_line())
                     self.notice('Check the agent input before pressing Enter.')
                 v.changed()
@@ -2075,13 +2174,14 @@ class Project(Gtk.ApplicationWindow):
                 self.notice('Waiting for the agent to accept input. Your draft is saved.')
             return
         screen,cursor = session.screen(),session.cursor_line()
-        if not parsing.prompt_is_empty(screen,cursor,brand):
+        if not parsing.prompt_ready(screen,cursor,brand):
             if from_queue is None:
                 if parsing.echoed(screen,cursor,value,allow_chip=False):
                     finish(True)
                 elif parsing.cli_owns_screen(screen,cursor,brand):
-                    self.notice(f'{brand.name} is showing its own screen. Your draft is saved.')
-                    self.cli_screen(session)
+                    # The view shows that screen as a card once it notices.
+                    view.changed()
+                    self.notice(f'{brand.name} has its own screen open. Your draft is saved.')
                 else:
                     view.editor.grab_focus()
                     self.notice('Draft saved. Ctrl Enter reviews the CLI input.')
@@ -2127,19 +2227,20 @@ class Project(Gtk.ApplicationWindow):
             self.notice('Agent changed. Your draft was kept.')
             return
         screen,cursor = s.screen(),s.cursor_line()
-        if not parsing.prompt_is_empty(screen,cursor,s.brand):
+        if not parsing.prompt_ready(screen,cursor,s.brand):
             # Review existing input without appending a second copy of a
             # partial paste or combining it with the editor's unsent draft.
             if parsing.input_field(screen,cursor) and not approvals.parse(screen):
                 self.composer.show_panel('input',screen,cursor)
                 self.notice('Reviewing CLI input. Your separate draft is saved.')
             elif parsing.cli_owns_screen(screen,cursor,s.brand):
-                self.notice(f'{s.brand.name} is showing its own screen. Your draft is saved.')
-                self.cli_screen(s)
+                self.composer.changed()
+                self.notice(f'{s.brand.name} has its own screen open. Your draft is saved.')
             else:
                 self.notice('Waiting for the agent prompt. Your draft is saved.')
             return
         s.image_refs = (s.image_refs+list(s.dropped))[-50:]
+        s.inserted = buf.get_text(*buf.get_bounds(),True)
         self.composer.attachments.clear()
         self.composer.show_panel('input','› '+parsing.mask_images(value,s.image_refs),(0,''))
         # Until the CLI echoes the paste, its prompt still looks empty. Do not leave input mode for that.
@@ -2201,14 +2302,16 @@ class Project(Gtk.ApplicationWindow):
             top.append(label(m.label,'usage-stat',hexpand=True))
             pct = max(0.,min(100.,m.percent))
             used,left = m.percent_labels()
-            top.append(label(used,'usage-number'))
+            # A reading from before its window reset says nothing about now.
+            top.append(label('—' if m.stale else used,'usage-number'))
             wrap.append(top)
-            track = Gtk.ProgressBar(fraction=pct/100,tooltip_text=f'{m.label} · {used} · {left}')
+            track = Gtk.ProgressBar(fraction=0 if m.stale else pct/100,
+                                    tooltip_text=f'{m.label} · {m.reset_text}' if m.stale else f'{m.label} · {used} · {left}')
             track.update_property([Gtk.AccessibleProperty.LABEL],[f'{m.label} quota used'])
             track.add_css_class('usage-track')
             track.add_css_class(m.severity if m.severity!='normal' else provider)
             wrap.append(track)
-            wrap.append(note(' · '.join(filter(None,(left,m.reset_text)))))
+            wrap.append(note(m.reset_text if m.stale else ' · '.join(filter(None,(left,m.reset_text)))))
             return wrap
 
         def render(items):
@@ -2238,11 +2341,9 @@ class Project(Gtk.ApplicationWindow):
                 for meter in item.meters:
                     column.append(meter_row(item.provider,meter))
                 if not item.meters:
-                    column.append(note('No local quota data','usage-stat'))
+                    column.append(note('No quota data yet','usage-stat'))
                 if item.plan or item.total_label:
                     column.append(note(' · '.join(filter(None,(item.plan,item.total_label))),'usage-stat'))
-                for text in item.live_notes:
-                    column.append(note(text,'usage-stat'))
                 if item.note:
                     column.append(note(item.note))
                 details.append(column)

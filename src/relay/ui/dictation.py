@@ -21,10 +21,12 @@ FRAME = RATE*2//40  # 25ms of mono signed 16-bit PCM
 
 class Meter:
     """Display-only 80 Hz high-pass, room floor and compressed RMS."""
-    def __init__(self):
+    def __init__(self,frame_ms=25):
         self.dc = None
         self.floor = 7.
-        self.recent = deque(maxlen=80)
+        self.recent = deque(maxlen=2000//frame_ms)
+        self.warmup = 500//frame_ms
+        self.rise = 1-.955**(frame_ms/25)
         self.signal = False
 
     def read(self,pcm):
@@ -39,12 +41,12 @@ class Meter:
         self.dc = dc
         rms = math.sqrt(power/len(samples))
         self.recent.append(rms)
-        if len(self.recent)>=20:
+        if len(self.recent)>=self.warmup:
             # Learn from pauses. Limit the rise so continuous quiet speech
             # doesn't become the new silence baseline.
             low = sorted(self.recent)[len(self.recent)//8]
             target = max(7.,min(24.,low*1.4))
-            self.floor += (target-self.floor)*(.045 if target>self.floor else .35)
+            self.floor += (target-self.floor)*(self.rise if target>self.floor else .35)
         self.signal = rms>max(18.,self.floor*1.6)
         return min(1.,(math.log10(max(1.,rms/self.floor))/3)**.82)
 
@@ -78,7 +80,8 @@ class Voice:
     def __init__(self,view):
         self.view = view
         self.state = self.proc = self.timer = None
-        self.levels = deque(maxlen=36)
+        # (index, level) pairs, so the waveform can place each sample in time.
+        self.levels = deque(maxlen=40)
         self.started = self.last_audio = self.last_signal = 0.
         self.cancelled = False
         self.preview = ''
@@ -99,7 +102,7 @@ class Voice:
                 or getattr(view.session,'call_pending',0)):
             return
         if not Path(os.getenv('RELAY_VOICE_MODEL','')).is_file():
-            view.window.notice('Speech model missing. Rebuild the Relay runtime.')
+            view.window.notice('Speech model missing. Set RELAY_VOICE_MODEL or rebuild the Nix runtime.')
             return
         try:
             proc = subprocess.Popen([os.getenv('RELAY_RECORDER','pw-record'),'--raw',
@@ -130,7 +133,11 @@ class Voice:
             self.timer = None
             self.stop()
             return False
-        self.view.waveform.set_levels(tuple(self.levels) if now-self.last_audio<.3 else ())
+        recent = tuple(self.levels)
+        if recent and now-self.last_audio<.3:
+            self.view.waveform.set_levels(tuple(v for _,v in recent),recent[-1][0]+1)
+        else:
+            self.view.waveform.set_levels(())
         return True
 
     def status(self):
@@ -179,6 +186,7 @@ class Voice:
         measured = 0
         meter = Meter()
         envelope = 0.
+        count = 0
         worker = None
         next_preview = RATE*2
         text = message = ''
@@ -196,7 +204,8 @@ class Voice:
                         value = meter.read(pcm[measured:measured+FRAME])
                         measured += FRAME
                         envelope += (value-envelope)*(.82 if value>envelope else .25)
-                        self.levels.append(envelope)
+                        self.levels.append((count,envelope))
+                        count += 1
                         if meter.signal:
                             self.last_signal = self.last_audio
                     if (measured>=next_preview and self.recording and self.last_signal

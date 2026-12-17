@@ -4,7 +4,7 @@ Everything Relay does, in detail. For an overview, see the [README](../README.md
 
 ## Getting started
 
-Relay uses GTK 4, VTE and Python. Run from the repository root on NixOS with flakes and nix-command enabled. The first launch builds a local runtime from the nixpkgs registry.
+Relay uses GTK 4, VTE and Python on Linux. When Nix is available, the first launch builds a local runtime from the nixpkgs registry. Enable flakes and nix-command for this path. You can also [run without Nix](#linux-without-nix).
 
 ```sh
 ./relay ~/Code/gnocchi ~/Code/GavBar
@@ -46,15 +46,17 @@ Live renders Markdown headings, lists, code, unified diffs and up to ten local i
 - **Thinking pill** shows the CLI's current activity verb, time and token count when available. During a voice call the call bar takes over: its title shows the verb, the detail line shows elapsed time and tokens, and the orb shows thinking. Relay removes recognized spinner rows from the displayed transcript. Pixel glyphs indicate activity and a dithered edge moves along the working tab. Only a successful prompt submission pulses the input border. A dot marks unread output when work settles outside the focused tab. Requests for intervention go to Attention.
 - **Enter** sends a draft after Relay verifies the foreground agent, an empty prompt and the echoed text or paste indicator. **Shift Enter** adds a line. If Relay cannot verify a paste, check the input before pressing Enter again. **Ctrl Enter** transfers your draft to an empty CLI prompt for manual review. If the CLI already has text, it opens that input for review and keeps your Relay draft separate. With an empty draft it opens command and file actions. **Up / Down** recall sent prompts and restore an unfinished draft.
 - **Ctrl C** copies selected response or draft text. With no selection it sends one Ctrl C to the foreground agent, allowing the CLI to interrupt work or ask for a second press to exit. During voice recording it cancels dictation. **Ctrl Shift C** only copies.
-- **Queue** a follow-up by pressing Enter during work. Cancel with ×. Queued messages stay with their session and can send while another tab is active. **Escape** or the stop icon interrupts work and pauses the queue. A second stop within 2.5 seconds sends Ctrl C if still working. Resume with the play button.
+- **Queue** a follow-up by pressing Enter during work. A message sent while the CLI is still starting waits the same way and goes as soon as its prompt is ready. Cancel with ×. Queued messages stay with their session and can send while another tab is active. **Escape** or the stop icon interrupts work and pauses the queue. A second stop within 2.5 seconds sends Ctrl C if still working. Resume with the play button.
 - **Scroll** up to pause following output. Switching tabs preserves your reading position. Return to the bottom to follow again. Page Up and Page Down also work from the composer. Relay keeps up to 50,000 displaced lines per session. Codex sessions launched from Chats use `--no-alt-screen` to preserve terminal scrollback. Commands typed into the shell are passed through unchanged. On a full-screen Codex redraw, Relay can restore missing rows from the most recent local reply if it can identify the conversation and match the visible ending. Missing logs, full redraws and resizes can still obscure intermediate lines.
 ### Voice
 
-The **microphone** or **Ctrl Shift D** toggles local dictation in every agent view. The waveform uses the microphone audio, and a temporary line in the composer previews the latest phrase roughly once a second. Preview words can change as you speak. Stop recording to transcribe the whole clip and append it to the editable draft once. **Escape** cancels. Relay never submits dictation automatically. Recording stops on focus loss, a tab switch or after two minutes.
+The **microphone** or **Ctrl Shift D** toggles local dictation in every agent view. The waveform follows the microphone level and scrolls at your display's frame rate, and a temporary line in the composer previews the latest phrase roughly once a second. Preview words can change as you speak. Stop recording to transcribe the whole clip and append it to the editable draft once. **Escape** cancels. Relay never submits dictation automatically. Recording stops on focus loss, a tab switch or after two minutes.
 
 PipeWire captures mono audio. The bundled whisper.cpp English tiny model runs locally. Set `RELAY_VOICE_MODEL` to use another compatible model. Relay removes temporary WAVs after processing. Only the text you submit goes to your agent.
 
-The **phone plus** button appears with an empty draft for harnesses with two-way voice. It starts the CLI's native call in the current session. Your provider handles the microphone, playback, access and any usage charges. The call bar shows the provider, elapsed time since detection, mute and hangup. The orb follows the CLI's reported state. It breathes while listening, pulses outward while speaking and stops when muted. It morphs between these states rather than cutting, and the call title rescrambles its letters into the new word. Relay doesn't open a second audio stream for the animation.
+The **phone plus** button appears with an empty draft for harnesses with two-way voice. It starts the CLI's native call in the current session. Your provider handles the microphone, playback, access and any usage charges. The call bar shows the provider, elapsed time since detection, mute and hangup. The orb follows the CLI's reported state. It breathes while listening, pulses outward while speaking and stops when muted. Ordinary activity labels animate between words. Microphone states and warnings appear immediately.
+
+For calls started with Relay's phone button or voice shortcut, the orb swells with your voice. Relay opens a second reader on the default PipeWire microphone while the CLI shows live listening controls. Each 10 ms of audio becomes one level and is discarded. Relay saves and sends none of that audio. The provider still handles the call itself. The local meter requires the visible tab, a focused window, animations enabled and no pending change or warning. It stops when the controls disappear or another panel takes over the CLI. If the meter is unavailable, the orb keeps breathing. Turn off motion in **Aa** to disable the meter.
 
 Switching tabs, hiding a project or leaving its window asks the CLI to mute the outgoing call. The call stays connected. A crossed-out microphone on the tab means the CLI confirmed mute. When you come back, Relay asks the CLI to unmute once, and only if Relay made that mute. A call you muted yourself stays muted. Relay doesn't unmute while local dictation is recording. A pending change or **Check mic** means silence isn't confirmed. Relay won't blindly repeat a toggle or change the system microphone. If a menu obscures the controls, check that call before speaking privately.
 
@@ -67,7 +69,11 @@ Relay forwards the default function keys and reads status from visible CLI contr
 
 ### Commands and approvals
 
-Type **/** in an empty draft to see the CLI's own completions. Relay renders recognized commands, choices, checkbox forms and section tabs as GTK controls. Arrow keys, Tab, Space, Enter and Escape go to the live CLI as appropriate. When Relay cannot identify the selection, use keyboard navigation. Unfamiliar interactive screens stay in the transcript with keyboard input routed to the CLI. When a CLI takes over the whole screen with its own key hints, such as Claude Code's `/buddy` picker, Relay hands that screen and the keyboard to the terminal. When the CLI's prompt returns, the chat view comes back with your draft.
+Type **/** in an empty draft to see the CLI's own completions. Relay renders recognized commands, choices, checkbox forms and section tabs as GTK controls. Arrow keys, Tab, Space, Enter and Escape go to the live CLI as appropriate. When Relay cannot identify the selection, use keyboard navigation. A picker's own keys and settings appear with it, such as **s** to use a model for this session only, or the effort level and ← → under Claude Code's `/model`.
+
+When a CLI opens its own page with key hints, such as Claude Code's `/config`, `/effort` or `/buddy`, Codex's `/status` or warnings, or Antigravity's `/help` and `/model`, Relay shows it as a card. The card keeps the CLI's colours, takes its title from the page and rewrites the page's key hints in Relay's style. Every key goes to the CLI while the card is open. A page that fills the screen gets the whole pane. Otherwise the transcript stays readable above the card. Some pages take two presses of Escape: the first leaves a search field, the second closes the page. When the CLI's prompt returns, the chat view comes back with your draft. Relay holds the last frame while the CLI redraws between screens, so the raw terminal never shows through.
+
+**Ctrl Enter** with a draft moves it into the CLI's own input for review. Enter sends it from there. Escape returns it to your draft. Relay verifies the caret is at the end before clearing the CLI. If the CLI ignores End, move to the end of the last line and press Escape again. If clearing stalls, Relay keeps a recovery copy in the draft. Review any text remaining in the CLI before sending.
 
 Answer approvals in chat, the sidebar of any window or **Attention** (Ctrl Shift A). Enter confirms the highlighted option. A digit chooses a numbered option. In Attention, Ctrl Enter opens the chat. A click on another option steps the CLI selection and waits for a matching redraw before confirming. A changed question, command or option list cancels the pending action.
 
@@ -75,7 +81,7 @@ Running `claude --resume`, `codex resume` or `agy --conversation` without an ID 
 
 ### Status and usage
 
-The fixed footer keeps recognized limit messages outside the transcript. Live text retains CLI colors and emphasis where the terminal provides matching text ranges. Usage warnings without a readable color get an amber fallback. **Ctrl Shift U** opens three columns of local usage. The 24-hour and 7-day activity summaries stay visible as you scroll through quota details. Each bar fills as quota is used. The label above shows the percentage used, and the line below shows what is left and when the limit resets, if known. Provider coverage varies. Claude token figures sample recent log entries. Codex and Antigravity show lifetime totals for chats active within each period. Only locally reported quota windows appear. A missing meter means the data was unavailable.
+The fixed footer keeps recognized limit messages outside the transcript. It shows a CLI's key hint only when that key works from the chat. Shift Tab cycles Claude Code's and Antigravity's modes, Codex's F2 opens its warnings, and other F keys or Ctrl keys a CLI advertises go straight to it. Ctrl A, C, V, X, Y and Z stay with Relay's editor, and hints for keys Relay can't pass on, such as `? for shortcuts`, are hidden. Live text retains CLI colors and emphasis where the terminal provides matching text ranges. Usage warnings without a readable color get an amber fallback. **Ctrl Shift U** opens three columns of local usage. The 24-hour and 7-day activity summaries stay visible as you scroll through quota details. Each bar fills as quota is used. The label above shows the percentage used, and the line below shows what is left and when the limit resets, if known. Provider coverage varies. Claude token figures sample recent log entries. Codex and Antigravity show lifetime totals for chats active within each period. Only locally reported quota windows appear. A missing meter means the data was unavailable. A reading taken before its window reset shows a dash and **Reset since this reading**, because it no longer describes your usage. Antigravity keeps no quota on disk and shows it only in its status line, with **Model quota** and **Quota reset time** turned on under **Usage Indicators** in its `/config`. Relay reads that from an open Antigravity tab and remembers the last reading, labelled with its age. A quota error in Antigravity's local log shows as a full meter until its reset.
 
 ## Activity
 
@@ -139,7 +145,24 @@ The Chats launcher passes formatting instructions to Claude Code and to Codex wh
 
 Run `nix build --impure -f package.nix` to create `result/bin/relay` and a desktop entry under `result/share/applications`.
 
+### Linux without Nix
+
+The checkout launcher uses system Python when Nix is absent. Set `RELAY_PYTHON` to choose a specific interpreter even if Nix is installed. This path requires Python 3.10+, GTK 4, PyGObject with Cairo, GTK 4 VTE (introspection namespace 3.91), Graphene, GdkPixbuf with SVG support and Mistune 3. The runtime check probes the GTK and VTE methods Relay uses. For example, on Debian 13 the corresponding packages are available with
+
+```sh
+sudo apt install python3-gi python3-gi-cairo python3-mistune gir1.2-gtk-4.0 gir1.2-vte-3.91 librsvg2-common
+export RELAY_PYTHON=/usr/bin/python3
+./relay --check-runtime
+./relay
+```
+
+The check opens no window or microphone and starts no agent. It checks imports and tools locally. It cannot verify desktop integration, the audio device or the installed CLIs. The system-Python path is experimental. For local dictation, install `pw-record` and `whisper-cli`, then set `RELAY_VOICE_MODEL` to an existing whisper.cpp model file. The default executables can be overridden with `RELAY_RECORDER` and `RELAY_WHISPER`. The normal shell and agent views work without local voice tools.
+
 ### Verifying CLI compatibility
+
+Run the focused checks from the repository root with `runtime/bin/relay-python -m unittest tests.test_cli_screens tests.test_approvals tests.test_interactions tests.test_voice_ui`. Substitute your chosen Python on a system installation. They replay sanitized VTE text, cursor and styled HTML captures from the three harnesses, plus generated variations in key labels, spacing, wrapping and separators. No provider calls are made. Passing them verifies the captured layouts. It does not certify a new CLI release.
+
+For an upstream change, start with the smallest failing screen in `tests/fixtures`. Preserve terminal columns and cursor position, remove account and project details, and add a test for both the changed screen and a similar-looking ordinary reply. Keep uncertain actions pending. A missing prompt must never drain a queued message, a moved selection must be verified again before confirmation, and reply text alone must never open the local mic meter.
 
 Relay follows the visible screen and foreground process. `agents/activity.py` recognizes work indicators, `agents/approvals.py` reads menu structure, and `agents/parsing.py` separates the transcript, draft and footer. A CLI update that changes its prompt layout, keyboard bindings or local history schema can need an adapter change. The tests cover representative screens and delayed repaints. When testing a new release, check the installed CLI's own trust and login prompts before sending anything.
 
