@@ -3,6 +3,8 @@
 Nothing here reads terminal content. Every animation follows the frame clock and
 stops when GTK animations are disabled or the widget is unmapped.
 """
+from functools import lru_cache
+from pathlib import Path
 import math
 import os
 import gi
@@ -11,7 +13,7 @@ gi.require_version('Gsk', '4.0')
 gi.require_version('Graphene', '1.0')
 gi.require_foreign("cairo")
 import cairo
-from gi.repository import Gtk, Gdk, Gsk, GLib, Graphene
+from gi.repository import Gtk, Gdk, Gsk, GLib, Graphene, GdkPixbuf
 
 
 def icon_control(button, compact=False):
@@ -170,25 +172,21 @@ class Loader(Gtk.Widget):
         self.paint(cr, s, t, False)
 
 
+@lru_cache(maxsize=48)
+def _project_texture(accent):
+    # Reuse the launcher vector, reversing the glyph for lighter backgrounds.
+    glyph = '#101113' if sum(c*w for c,w in zip(rgb(accent),(.21,.72,.07)))>.57 else '#fff'
+    svg = (Path(__file__).parent/'icons/relay.svg').read_text()
+    svg = svg.replace('fill="#fff"',f'fill="{glyph}"').replace('fill="#000"',f'fill="{accent}"')
+    loader = GdkPixbuf.PixbufLoader.new_with_type('svg')
+    loader.set_size(64,64)
+    loader.write(svg.encode())
+    loader.close()
+    return Gdk.Texture.new_for_pixbuf(loader.get_pixbuf())
+
+
 def project_mark(accent):
-    """A block cursor with a two-step dither trail, distinct from status dots."""
-    mark = Gtk.DrawingArea(content_width=16,content_height=16,
-                           valign=Gtk.Align.CENTER,halign=Gtk.Align.CENTER)
-    color = rgb(accent)
-    def draw(area,cr,w,h):
-        cr.translate((w-16)//2,(h-16)//2)
-        cr.set_source_rgba(*color,1)
-        cr.rectangle(9,2,6,12)
-        cr.fill()
-        for i in range(4):
-            cr.set_source_rgba(*color,.78)
-            cr.rectangle(5,2+i*3,2,2)
-            cr.fill()
-            cr.set_source_rgba(*color,.48)
-            cr.rectangle(1,3+i*3,2,2)
-            cr.fill()
-    mark.set_draw_func(draw)
-    return mark
+    return Gtk.Image(paintable=_project_texture(accent),pixel_size=20,valign=Gtk.Align.CENTER)
 
 
 def ease_out(p):

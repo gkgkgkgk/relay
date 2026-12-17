@@ -14,6 +14,33 @@ import usage
 
 
 class InteractionTests(unittest.TestCase):
+    def test_native_voice_only_follows_live_call_controls(self):
+        from activity import voice_status
+        self.assertEqual(voice_status('codex','› \n  voice ● listen    f9 mute   /voice stop'),'Listening')
+        self.assertEqual(voice_status('codex','› \n  voice muted    f9 unmute   /voice stop'),'Muted')
+        self.assertEqual(voice_status('agy','> \n  Live 01:21 · speaking · f6 mute · esc hang up'),'Speaking')
+        self.assertIsNone(voice_status('codex','Use /voice mute to mute or /voice to stop.\n› '))
+        self.assertIsNone(voice_status('agy','Started voice chat\n> \n? for shortcuts'))
+        self.assertIsNone(voice_status('claude','❯ \n  voice ● listen    f9 mute   /voice stop'))
+
+    def test_microphone_meter_is_independent_of_pipe_boundaries(self):
+        import array, io
+        pcm = array.array('h',[0]*4000+[1500,-1500]*4000+[0]*4000).tobytes()
+        def replay(chunk):
+            class Audio(io.BytesIO):
+                def read1(self,n):
+                    return super().read1(min(n,chunk))
+            proc = NS(stdout=Audio(pcm),poll=lambda:0,wait=Mock())
+            voice = dictation.Voice(None)
+            voice.cancelled = True
+            with patch.object(GLib,'idle_add'):
+                voice.capture(proc,None)
+            return tuple(voice.levels)
+        signal = replay(1600)
+        self.assertEqual(signal,replay(411))
+        self.assertGreater(max(signal),.5)
+        self.assertLess(signal[-1],.1)
+
     def test_cancel_never_deletes_a_dropped_file(self):
         with tempfile.TemporaryDirectory() as root:
             original = Path(root,'photo.png')

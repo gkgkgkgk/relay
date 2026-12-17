@@ -6,11 +6,11 @@ let
     desktopName = "Relay";
     comment = "Project terminals and agent chats";
     exec = "relay %F";
-    icon = "utilities-terminal";
+    icon = "dev.relay.Terminal";
     categories = [ "System" "TerminalEmulator" "Development" ];
     terminal = false;
   };
-in pkgs.runCommand "relay-0.17.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+in pkgs.runCommand "relay-0.18.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
   mkdir -p $out/{bin,lib/relay}
   cp ${./app.py} $out/lib/relay/app.py
   cp ${./chats.py} $out/lib/relay/chats.py
@@ -29,6 +29,8 @@ in pkgs.runCommand "relay-0.17.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } 
   cp ${./style.css} $out/lib/relay/style.css
   cp -r ${./icons} $out/lib/relay/icons
   cp -r ${./bin} $out/lib/relay/bin
-  cp -r ${desktop}/share $out/share
+  mkdir -p $out/share
+  cp -r ${desktop}/share/applications $out/share/
+  install -Dm644 ${./icons/relay.svg} $out/share/icons/hicolor/scalable/apps/dev.relay.Terminal.svg
   makeWrapper ${runtime}/bin/relay-python $out/bin/relay --add-flags "$out/lib/relay/app.py"
 ''

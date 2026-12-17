@@ -52,6 +52,7 @@ def steps():
     w = app.projects[Path.cwd()]
     a = w.active
     assert a.pid
+    assert Gtk.IconTheme.get_for_display(w.get_display()).has_icon('relay')
     if os.environ.get('RELAY_MOUSE_TEST'):
         import runpy
         helpers=runpy.run_path(os.environ['RELAY_MOUSE_TEST'])
@@ -200,8 +201,11 @@ def steps():
     if os.environ.get('SHOT'):
         subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay.png'],check=True)
     for fn in [w.help,w.usage,w.find,w.rename]:
+        w.attention()
+        assert w.switch_results is not None
         fn()
         yield 120
+        assert w.switch_results is None and w.overlay.get_child().is_sensitive(), 'stacked attention underneath '+fn.__name__
         d = next(d for d in Gtk.Window.list_toplevels() if d.get_transient_for()==w)
         if fn == w.find:
             d.get_child().get_first_child().set_text('test')
@@ -213,7 +217,20 @@ def steps():
                 yield 25
             assert len(list(summary))==3 and summary.get_homogeneous()
             assert summary.get_orientation()==Gtk.Orientation.HORIZONTAL
-        d.destroy()
+        d.close()
+    w.help()
+    yield 80
+    old = w.panel_window
+    assert w.panel_shortcut(Gdk.KEY_a,ctrl|Gdk.ModifierType.SHIFT_MASK)
+    assert not old.get_visible() and w.switch_results is not None
+    assert w.key(None,Gdk.KEY_u,0,ctrl|Gdk.ModifierType.SHIFT_MASK)
+    assert w.switch_results is None and w.panel_window.get_title()=='Harness usage'
+    w.show_reader('Example',Gtk.Label(label='A preview'))
+    assert w.panel_window is None and w.reader
+    w.find()
+    assert not w.reader and w.panel_window.get_title()=='Find in scrollback'
+    w.dismiss_panels()
+    assert w.overlay.get_child().is_sensitive()
     import chats
     from unittest.mock import patch
     from uuid import uuid4
@@ -256,6 +273,34 @@ sleep 10
             w.select(src)
             assert w.composer is view
             assert 'terminal redraw' in view.last and 'echo hello' not in view.last
+            if provider in ('agy','codex'):
+                codex = provider=='codex'
+                prompt = '› ' if codex else '> '
+                live = ('voice ● listen    f9 mute   /voice stop' if codex else
+                        'Live 00:01 · listening · f6 mute · esc hang up')
+                with patch.object(src.term,'get_text_format',return_value=prompt) as screen, \
+                     patch.object(src.term,'feed_child') as feed,patch.object(src,'cursor_line',return_value=(2,prompt)):
+                    assert view.call_start.get_visible()
+                    view.call_start.emit('clicked')
+                    feed.assert_called_once_with(b'\x1b[19~' if codex else b'\x1b[17~')
+                    screen.return_value = prompt+'\n'+live
+                    src.update()
+                    view.indicator()
+                    assert view.call_bar.get_visible() and not view.mic.get_sensitive()
+                    assert src.call=='Listening' and not src.call_pending
+                    view.call_mute.emit('clicked')
+                    feed.assert_called_with(b'\x1b[20~' if codex else b'\x1b[17~')
+                    screen.return_value = prompt+'\n'+live.replace('mute','unmute')
+                    src.update()
+                    view.indicator()
+                    assert src.call=='Muted'
+                    view.call_bar.get_last_child().emit('clicked')
+                    feed.assert_called_with(b'\x1b[19~' if codex else b'\x1b')
+                src.update()
+                view.indicator()
+                assert not src.call and not view.call_bar.get_visible()
+            else:
+                assert view.call_start is None
             prompt = view.buf.get_start_iter().forward_search('Can you check',Gtk.TextSearchFlags.TEXT_ONLY,None)
             assert prompt and prompt[0].has_tag(view.buf.get_tag_table().lookup('user'))
             with patch.object(w,'visible_text',return_value='Intro\n❯ First line\n  Second line\nAnswer\n─ Worked for 1s ───\n› \n  gpt-5 high · 42% context left'):
@@ -368,8 +413,9 @@ sleep 10
                 recorder.chmod(0o700)
                 with patch.dict(os.environ,RELAY_RECORDER=str(recorder),RELAY_VOICE_MODEL=str(recorder)), patch('dictation.transcribe',return_value='Mic test') as transcribe:
                     view.mic.emit('clicked')
-                    yield 500
+                    yield 1250
                     assert view.voice.recording and view.waveform.get_mapped()
+                    assert view.voice_preview.get_text()=='Mic test' and not src.draft.get_char_count()
                     assert max(view.waveform.samples)>0 and view.mic.has_css_class('recording')
                     view.mic.emit('clicked')
                     yield 300
@@ -379,7 +425,8 @@ sleep 10
                     assert view.voice.recording
                     w.key(None,Gdk.KEY_Escape,0,0)
                     yield 180
-                    assert not view.voice.state and transcribe.call_count==1
+                    assert not view.voice.state and transcribe.call_count==2
+                    assert not view.voice_preview.get_visible()
                     src.draft.set_text('')
                     # Leave while dictating and come back during transcription.
                     import threading

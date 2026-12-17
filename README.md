@@ -44,7 +44,20 @@ Live renders Markdown headings, lists, code, unified diffs and up to ten local i
 - **Ctrl C** copies selected response or draft text. With no selection it sends one Ctrl C to the foreground agent, allowing the CLI to interrupt work or ask for a second press to exit. During voice recording it cancels dictation. **Ctrl Shift C** only copies.
 - **Queue** a follow-up by pressing Enter during work. Cancel with ×. Queued messages stay with their session and can send while another tab is active. **Escape** or the stop icon interrupts work and pauses the queue. A second stop within 2.5 seconds sends Ctrl C if still working. Resume with the play button.
 - **Scroll** up to pause following output. Switching tabs preserves your reading position. Return to the bottom to follow again. Page Up and Page Down also work from the composer. Relay keeps up to 50,000 displaced lines per session. Codex sessions launched from Chats use `--no-alt-screen` to preserve terminal scrollback. Commands typed into the shell are passed through unchanged. On a full-screen Codex redraw, Relay can restore missing rows from the most recent local reply if it can identify the conversation and match the visible ending. Missing logs, full redraws and resizes can still obscure intermediate lines.
-- **Voice** works in all three agent views. Click the mic or press **Ctrl Shift D** to start. The waveform shows live microphone levels. Click the red stop icon or press the shortcut again to append the transcript to your draft. **Escape** discards the recording. Ordinary spaces stay in the editor. Recording stops on focus loss or after two minutes. The Nix runtime includes PipeWire, whisper.cpp and the English tiny model. Set `RELAY_VOICE_MODEL` to use another compatible local model. Audio stays local and temporary recordings are deleted after processing.
+### Voice
+
+The **microphone** or **Ctrl Shift D** toggles local dictation in every agent view. The waveform uses the microphone audio, and a temporary line in the composer previews the latest phrase roughly once a second. Preview words can change as you speak. Stop recording to transcribe the whole clip and append it to the editable draft once. **Escape** cancels. Relay never submits dictation automatically. Recording stops on focus loss, a tab switch or after two minutes.
+
+PipeWire captures mono audio. The bundled whisper.cpp English tiny model runs locally. Set `RELAY_VOICE_MODEL` to use another compatible model. Relay removes temporary WAVs after processing. Only the text you submit goes to your agent.
+
+The separate **sound bars** button appears with an empty draft for harnesses with two-way voice. It invokes the CLI's native call in the current session. Your provider handles the microphone, playback, access and any usage charges. Native calls can remain active in a background tab. Check the voice marker on the tab and use the call controls to end the call before leaving it unattended.
+
+| Harness | Start or end | Mute or unmute |
+| --- | --- | --- |
+| [Codex](https://learn.chatgpt.com/docs/developer-commands?surface=cli) | F8 | F9 |
+| [Antigravity](https://antigravity.google/docs/cli/commands/voice/) | F6 starts, Esc ends | F6 during a call |
+
+Relay forwards the default function keys and reads status from visible CLI controls. Availability depends on your build, key bindings, account and audio devices. If the state is unclear, use `/voice stop` in the CLI. [Claude Code](https://code.claude.com/docs/en/voice-dictation) documents dictation only, so Relay shows the local microphone there.
 
 ### Commands and approvals
 
@@ -92,9 +105,13 @@ The library and recovery files live in `$XDG_STATE_HOME/relay` (default `~/.loca
 
 ## Appearance and window navigation
 
+A project shows one Relay panel at a time. Opening another panel replaces the previous one. Escape returns directly to the session. Confirmation dialogs and native system pickers still require a response.
+
+The launcher uses [relay.svg](icons/relay.svg), with a [multi-size ICO](icons/relay.ico) for other desktops.
+
 Relay uses translucent surfaces with GTK backdrop blur where supported. Project color fades from the upper left into neutral glass. The active row, tab and header carry that same accent. Harness colors stay on agent controls, activity indicators and messages. Terminal zoom follows the desktop DPI and rounds to whole pixels. Relay keeps the cell grid aligned while allowing glyph outlines to render without forced hinting. The chat runs edge to edge. Only the sidebar and tab bar have borders. The sidebar and tab bar slide and fade. They translate rather than clip, because GTK 4.24 crashes on a collapsing clip region under blur, and the layout changes once per transition so the terminal does not rewrap every frame. Tabs swap immediately and fade in, so two terminal cursors never overlap. The software renderer (Cairo) limits blurred shadows and looping animations. The window has no minimize, maximize or close buttons. Use the keyboard button for shortcuts. Close the window from your desktop, for example with Alt F4, and close a tab with Ctrl Shift W. The version appears at the bottom of the sidebar and in the shortcuts list.
 
-The sidebar replaces the top tab strip when open. Double-click empty space in the session list or tab strip to start a shell in the current project. Middle-click a session in either place to request closing it. Click the colored block cursor beside the window title or any sidebar project to change its color. Relay saves your color locally. If another open project already uses it, Relay picks a temporary accent and keeps your preference for a future launch. Ctrl Shift T and Ctrl Shift W also work.
+The sidebar replaces the top tab strip when open. Double-click empty space in the session list or tab strip to start a shell in the current project. Middle-click a session in either place to request closing it. Click the colored Relay icon beside the window title or any sidebar project to change its color. Relay saves your color locally. If another open project already uses it, Relay picks a temporary accent and keeps your preference for a future launch. Ctrl Shift T and Ctrl Shift W also work.
 
 Relay briefly shows project names and parent paths when it sees Alt Tab or loses focus with Alt held. Holding Alt alone and using Alt with arrow keys leave the terminal unobstructed. Releasing Alt or returning focus clears them, with a timeout in case the desktop intercepts the release. This helps live Alt Tab thumbnails. Switchers can use cached images or icons, and Relay cannot see Alt presses in other apps.
 

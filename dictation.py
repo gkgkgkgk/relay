@@ -16,6 +16,7 @@ from gi.repository import GLib
 
 RATE = 16000
 MAX_SECONDS = 120
+FRAME = RATE*2//40  # 25ms of mono signed 16-bit PCM
 
 
 def level(pcm):
@@ -24,7 +25,16 @@ def level(pcm):
     if not samples:
         return 0.
     rms = math.sqrt(sum(x*x for x in samples)/len(samples))
-    return min(1.,max(0.,20*math.log10(max(1,rms)/12)/57))
+    return min(1.,max(0.,20*math.log10(max(1,rms)/54)/48))
+
+
+def decode(pcm,root):
+    with tempfile.NamedTemporaryFile(dir=root,suffix='.wav') as f:
+        with wave.open(f,'wb') as wav:
+            wav.setparams((1,2,RATE,0,'NONE',''))
+            wav.writeframes(pcm[:len(pcm)//2*2])
+        f.flush()
+        return transcribe(f.name)
 
 
 def transcribe(path):
@@ -46,6 +56,7 @@ class Voice:
         self.levels = deque(maxlen=36)
         self.started = self.last_audio = self.last_signal = 0.
         self.cancelled = False
+        self.preview = ''
 
     @property
     def recording(self):
@@ -59,14 +70,15 @@ class Voice:
 
     def start(self):
         view = self.view
-        if self.state or view.sending or view.session.direct:
+        if (self.state or view.sending or view.session.direct or getattr(view.session,'call',None)
+                or getattr(view.session,'call_pending',0)):
             return
         if not Path(os.getenv('RELAY_VOICE_MODEL','')).is_file():
             view.window.notice('Speech model missing. Rebuild the Relay runtime.')
             return
         try:
             proc = subprocess.Popen([os.getenv('RELAY_RECORDER','pw-record'),'--raw',
-                '--rate=16000','--channels=1','--format=s16','--latency=50ms','-'],
+                '--rate=16000','--channels=1','--format=s16','--latency=25ms','-'],
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         except OSError:
             view.window.notice('Unable to start the PipeWire recorder.')
@@ -74,11 +86,12 @@ class Voice:
         self.proc = proc
         view.session.dictation = self
         self.cancelled = False
+        self.preview = ''
         self.levels.clear()
         self.state = 'listening'
         self.started = time.monotonic()
         self.last_signal = self.last_audio = 0.
-        self.timer = GLib.timeout_add(40,self.monitor)
+        self.timer = GLib.timeout_add(25,self.monitor)
         threading.Thread(target=self.capture,args=(proc,view.window.app.runtime.name),daemon=True).start()
         view.indicator()
         view.editor.grab_focus()
@@ -108,6 +121,8 @@ class Voice:
             GLib.source_remove(self.timer)
             self.timer = None
         self.cancelled = cancel
+        if cancel:
+            self.preview = ''
         self.state = 'transcribing'
         proc = self.proc
         if proc.poll() is None:
@@ -120,21 +135,53 @@ class Voice:
         if self.view.running:
             self.view.indicator()
 
+    def partial(self,proc,pcm,root):
+        # Previews are speculative. An older recording must never update the
+        # next one, and only the full pass can change a user's draft.
+        try:
+            words = decode(pcm,root)
+        except (KeyError,OSError,EOFError,wave.Error,subprocess.SubprocessError):
+            return
+        def show():
+            if words and self.proc is proc and self.recording and self.view.running:
+                self.preview = words
+                self.view.indicator()
+            return False
+        GLib.idle_add(show)
+
     def capture(self,proc,root):
         pcm = bytearray()
+        measured = 0
+        envelope = 0.
+        worker = None
+        next_preview = RATE*2
         text = message = ''
         try:
             with proc.stdout as stream:
                 while len(pcm)<RATE*2*MAX_SECONDS:
-                    chunk = stream.read1(1600)
+                    chunk = stream.read1(FRAME)
                     if not chunk:
                         break
                     pcm.extend(chunk)
-                    value = level(chunk[:len(chunk)//2*2])
-                    self.levels.append(value)
                     self.last_audio = time.monotonic()
-                    if value>.06:
-                        self.last_signal = self.last_audio
+                    # PipeWire reads need not end at a sample boundary. Keep
+                    # incomplete frames, and smooth in audio time, not UI time.
+                    while measured+FRAME<=len(pcm):
+                        value = level(pcm[measured:measured+FRAME])
+                        measured += FRAME
+                        envelope += (value-envelope)*(.82 if value>envelope else .25)
+                        self.levels.append(envelope)
+                        if value>.04:
+                            self.last_signal = self.last_audio
+                    if (measured>=next_preview and self.recording and self.last_signal
+                            and self.last_audio-self.last_signal<1.2
+                            and (not worker or not worker.is_alive())):
+                        # Bound CPU and latency on long recordings. The live
+                        # line follows the latest phrase, the final pass uses all audio.
+                        tail = bytes(pcm[max(0,measured-RATE*2*10):measured])
+                        worker = threading.Thread(target=self.partial,args=(proc,tail,root),daemon=True)
+                        worker.start()
+                        next_preview = measured+RATE*2
             if proc.poll() is None and len(pcm)>=RATE*2*MAX_SECONDS:
                 proc.terminate()
             proc.wait(timeout=2)
@@ -145,13 +192,7 @@ class Voice:
                 elif not self.last_signal:
                     message = 'No signal. Check microphone mute and input volume.'
                 else:
-                    # Close the WAV header before passing the file to Whisper.
-                    with tempfile.NamedTemporaryFile(dir=root,suffix='.wav') as f:
-                        with wave.open(f,'wb') as wav:
-                            wav.setparams((1,2,RATE,0,'NONE',''))
-                            wav.writeframes(pcm[:len(pcm)//2*2])
-                        f.flush()
-                        text = transcribe(f.name)
+                    text = decode(pcm,root)
                     if not text:
                         message = 'No speech detected. Try recording again.'
         except (KeyError,OSError,EOFError,wave.Error,subprocess.SubprocessError):
@@ -167,6 +208,7 @@ class Voice:
             GLib.source_remove(self.timer)
             self.timer = None
         self.state = self.proc = None
+        self.preview = ''
         session = self.view.session
         session.dictation = None
         if session not in self.view.window.sessions:

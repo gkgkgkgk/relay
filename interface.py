@@ -13,7 +13,7 @@ from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf
 from preview import IMAGES
 import actions
 import approvals
-from activity import parse_thinking_line, strip_interrupt, interrupt_footer
+from activity import VOICE_KEYS, parse_thinking_line, strip_interrupt, interrupt_footer
 import fx
 import html as _html
 from pathlib import Path
@@ -687,6 +687,19 @@ class LiveView(Gtk.Box):
         self.voice = session.dictation or Voice(self)
         self.voice.view = self
         header.append(self.status)
+        self.call_bar = Gtk.Box(spacing=5,visible=False)
+        self.call_label = Gtk.Label()
+        self.call_label.add_css_class('call-status')
+        self.call_bar.append(self.call_label)
+        self.call_mute = fx.icon_control(Gtk.Button(focus_on_click=False),compact=True)
+        self.call_mute.connect('clicked',lambda *_: window.voice_action('mute'))
+        self.call_bar.append(self.call_mute)
+        end = fx.icon_control(Gtk.Button(tooltip_text='End voice call',focus_on_click=False),compact=True)
+        end.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons/hangup.svg')))
+        end.add_css_class('stop-btn')
+        end.connect('clicked',lambda *_: window.voice_action('end'))
+        self.call_bar.append(end)
+        header.append(self.call_bar)
         def control(text,fn):
             b = Gtk.Button(label=text,focus_on_click=False)
             b.set_tooltip_text('Zoom in' if text=='+' else 'Zoom out')
@@ -837,6 +850,9 @@ class LiveView(Gtk.Box):
             widget.get_style_context().add_provider(self.font,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+1)
         self.attachments = attachments.Attachments(self)
         bottom.append(self.attachments)
+        self.voice_preview = Gtk.Label(xalign=0,visible=False,ellipsize=Pango.EllipsizeMode.START)
+        self.voice_preview.add_css_class('voice-preview')
+        bottom.append(self.voice_preview)
         line = Gtk.Box(spacing=8)
         line.add_css_class("prompt-line")
         prefix = Gtk.Label(label={'claude':'❯','codex':'›'}.get(self.brand.provider,'>'),valign=Gtk.Align.START)
@@ -854,6 +870,15 @@ class LiveView(Gtk.Box):
         self.mic.connect('clicked',self.voice.toggle)
         self.mic_state = ''
         line.append(self.mic)
+        self.call_start = None
+        if self.brand.provider in VOICE_KEYS:
+            key = 'F8' if self.brand.provider=='codex' else 'F6'
+            self.call_start = fx.icon_control(Gtk.Button(focus_on_click=False,
+                tooltip_text=f'Start a voice call with {self.brand.name}  {key} · Audio handled by the provider'))
+            self.call_start.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons/voice.svg')))
+            self.call_start.add_css_class('send-btn')
+            self.call_start.connect('clicked',lambda *_: window.voice_action('start'))
+            line.append(self.call_start)
         self.stop_btn = Gtk.Button(focus_on_click=False,valign=Gtk.Align.CENTER,visible=False,
                                    tooltip_text='Stop task  Esc')
         self.stop_btn.set_child(Gtk.Image.new_from_file(str(_ROOT/'icons'/'stop.svg')))
@@ -1171,12 +1196,31 @@ class LiveView(Gtk.Box):
             self.mic.update_property([Gtk.AccessibleProperty.LABEL],['Stop and transcribe' if recording else 'Dictate locally'])
             self.mic.set_tooltip_text('Stop and transcribe  Ctrl Shift D' if recording else
                                       'Dictate locally  Ctrl Shift D')
-        self.mic.set_sensitive(not self.sending and voice!='transcribing')
+        if self.voice_preview.get_text()!=self.voice.preview:
+            self.voice_preview.set_text(self.voice.preview)
+        self.voice_preview.set_visible(bool(self.voice.preview))
+        call = self.session.call
+        pending = self.session.call_pending
+        self.mic.set_sensitive(not self.sending and voice!='transcribing' and not call and not pending)
+        self.call_bar.set_visible(bool(call))
+        if call and self.call_label.get_text()!='Voice · '+call:
+            self.call_label.set_text('Voice · '+call)
+            self.call_mute.set_icon_name('microphone-sensitivity-muted-symbolic' if call=='Muted' else 'audio-input-microphone-symbolic')
+            mute = 'Unmute microphone' if call=='Muted' else 'Mute microphone'
+            self.call_mute.set_tooltip_text(mute)
+            self.call_mute.update_property([Gtk.AccessibleProperty.LABEL],[mute])
+        self.call_bar.set_sensitive(not self.session.direct and not pending and state!='approval')
         # The pill is the only place for live status, tokens and elapsed time.
-        self.status.set_text({'failed':'Failed','waiting':'Waiting for input',
+        self.status.set_text('Requesting voice…' if pending and not call else
+                             {'failed':'Failed','waiting':'Waiting for input',
                               'completed':'Completed'}.get(state,''))
         self.stop_btn.set_visible(working and state!='approval')
         has_draft = bool(self.session.draft.get_char_count() or self.session.dropped)
+        if self.call_start:
+            offer = not (has_draft or call or voice or self.sending or self.attachments.pending)
+            self.call_start.set_visible(offer)
+            self.call_start.set_sensitive(not pending and state!='approval')
+            self.insert.set_visible(not offer)
         action = 'Queue message' if working else 'Send'
         if self.insert.get_tooltip_text()!=action+'  Enter':
             self.insert.set_tooltip_text(action+'  Enter')

@@ -24,12 +24,12 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Vte', '3.91')
 from gi.repository import Gtk, Gdk, Gio, GLib, Pango, Vte
-from activity import ATTENTION, COLORS, foreground, infer
+from activity import ATTENTION, COLORS, VOICE_KEYS, foreground, infer, voice_status
 from preview import content, document
 from motion import CursorGlide
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '0.17.0'
+VERSION = '0.18.0'
 GLib.set_application_name('Relay')
 V = Gtk.Orientation.VERTICAL
 KEYS = {
@@ -108,6 +108,8 @@ class Session:
                                  self.name in ('bash','zsh','sh','fish','dash','nu','ksh'))
         self.draft = Gtk.TextBuffer()
         self.dictation = None
+        self.call = None
+        self.call_pending = 0
         self.dropped = {}
         self.image_refs = []
         self.read_size = 15
@@ -382,6 +384,7 @@ class Session:
         if not self.pid:
             return False
         old = self.name, self.state
+        old_call = self.call
         try:
             name, agent = foreground(self.pid)
             self.name = agent or name
@@ -396,6 +399,13 @@ class Session:
                 at_bottom = adj.get_value()+adj.get_page_size()>=adj.get_upper()-.5
                 screen = (t.get_text_format(Vte.Format.TEXT) or '') if at_bottom else ''
                 state = 'approval' if agent=='Antigravity' and agy_prompt.needs_terminal(screen) else infer(screen)
+        if not agent or self.name!=old[0]:
+            self.call = None
+            self.call_pending = 0
+        if agent and at_bottom and self.brand and not self.direct and state!='approval':
+            self.call = voice_status(self.brand.provider,screen)
+            if self.call!=old_call:
+                self.call_pending = 0
         if agent and self.name != old[0]:
             self.explicit = None
         try:
@@ -453,7 +463,7 @@ class Session:
         elif self.state=='working' and self.settle is not None:
             GLib.source_remove(self.settle)
             self.settle = None
-        return menu_changed or old != (self.name, self.state)
+        return menu_changed or old_call!=self.call or old != (self.name, self.state)
 
     def row(self, subtitle=False):
         row = box(spacing=9)
@@ -486,6 +496,8 @@ class Session:
             row.append(label(self.state,'small'))
         elif self.state=='unknown' and subtitle:
             row.append(label('Unknown','small'))
+        if self.call:
+            row.append(Gtk.Image(file=str(ROOT/'icons/voice.svg'),tooltip_text='Voice · '+self.call))
         if self.unread and self.state not in ATTENTION:
             row.append(fx.unread_mark(brand.accent if brand else self.window.accent))
         return row
@@ -503,7 +515,7 @@ class Project(Gtk.ApplicationWindow):
         Gtk.StyleContext.add_provider_for_display(self.get_display(),self.tint,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION+1)
         self.sessions = []
         self.active = None
-        self.dialog = None
+        self.dialog = self.panel_window = None
         self.update_results = None
         header = Gtk.HeaderBar(show_title_buttons=False)
         self.set_titlebar(header)
@@ -631,6 +643,7 @@ class Project(Gtk.ApplicationWindow):
         """)
 
     def choose_color(self,parent=None):
+        (parent or self).dismiss_panels()
         dialog = Gtk.ColorDialog(title='Project color',with_alpha=False)
         def chosen(dialog,result):
             try:
@@ -673,6 +686,26 @@ class Project(Gtk.ApplicationWindow):
         if key in (Gdk.KEY_Alt_L,Gdk.KEY_Alt_R):
             self.app.clear_ids()
 
+    def panel_shortcut(self,key,mods):
+        if not mods & Gdk.ModifierType.CONTROL_MASK or mods & Gdk.ModifierType.ALT_MASK:
+            return False
+        if key==Gdk.KEY_space:
+            if self.switch_results is not None and not self.showing_attention:
+                self.dismiss_switch()
+            else:
+                self.switch()
+            return True
+        k = (Gdk.keyval_name(key) or '').lower()
+        if mods & Gdk.ModifierType.SHIFT_MASK and k in ('a','h','u','l','r','f','p','o','m'):
+            if k=='m' and self.reader:
+                self.dismiss_reader()
+            elif k=='a' and self.switch_results is not None and self.showing_attention:
+                self.dismiss_switch()
+            else:
+                getattr(self,KEYS[k][1])()
+            return True
+        return False
+
     def key(self, controller, key, code, mods):
         ctrl = mods & Gdk.ModifierType.CONTROL_MASK
         shift = mods & Gdk.ModifierType.SHIFT_MASK
@@ -689,6 +722,8 @@ class Project(Gtk.ApplicationWindow):
             return False
         if self.app.alt_held and key not in (Gdk.KEY_Tab,Gdk.KEY_ISO_Left_Tab,Gdk.KEY_Shift_L,Gdk.KEY_Shift_R):
             self.app.clear_ids()
+        if (self.reader or self.action_list or self.switch_results) and self.panel_shortcut(key,mods):
+            return True
         if self.composer is not None and not (self.reader or self.action_list or self.switch_results):
             if ctrl and k in ('Tab','ISO_Left_Tab','Page_Up','Page_Down'):
                 delta = -1 if shift or k=='Page_Up' else 1
@@ -785,6 +820,14 @@ class Project(Gtk.ApplicationWindow):
                 if not self.active.term.has_focus() and controller:
                     return controller.forward(self.active.term)
                 return False
+            provider = self.composer.brand.provider
+            if not mods & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.ALT_MASK|Gdk.ModifierType.SHIFT_MASK):
+                if provider=='codex' and k in ('F8','F9'):
+                    self.voice_action('mute' if k=='F9' else 'end' if self.active.call else 'start')
+                    return True
+                if provider=='agy' and (k=='F6' or k=='Escape' and self.active.call):
+                    self.voice_action('end' if k=='Escape' else 'mute' if self.active.call else 'start')
+                    return True
             if ctrl and shift and k in ('D','d'):
                 self.composer.voice.toggle()
                 return True
@@ -898,13 +941,7 @@ class Project(Gtk.ApplicationWindow):
             return
         if self.active is s:
             # Clicking an already-open tab should never tear down and replay LiveView.
-            self.action_request = None
-            if self.reader:
-                self.dismiss_reader()
-            if self.action_list is not None:
-                self.dismiss_actions()
-            if self.switch_results is not None:
-                self.dismiss_switch()
+            self.dismiss_panels()
             had_unread = s.unread
             s.unread = False
             if not self.is_active() or not self.get_visible():
@@ -1341,6 +1378,7 @@ class Project(Gtk.ApplicationWindow):
             self.notice('No actions found. Select a command and press Ctrl Enter.')
             GLib.idle_add(self.restore_agent)
             return
+        self.dismiss_panels()
         self.action_shade = shade = box(True)
         shade.add_css_class('shade')
         panel = box(True,spacing=10,width_request=540,height_request=300,
@@ -1447,11 +1485,11 @@ class Project(Gtk.ApplicationWindow):
         def run():
             command = buf.get_text(*buf.get_bounds(),True)
             if command.strip():
-                d.destroy()
+                d.close()
                 launch(command)
         launch_button = button("Run in new tab",run,style="suggested-action")
         actions = box(spacing=8,halign=Gtk.Align.END)
-        cancel = button("Cancel",d.destroy)
+        cancel = button("Cancel",d.close)
         actions.append(cancel)
         actions.append(launch_button)
         panel.append(actions)
@@ -1621,14 +1659,14 @@ class Project(Gtk.ApplicationWindow):
                     hint.set_text(str(e))
                     return
             if existing:
-                d.destroy()
+                d.close()
                 self.select(existing)
                 if note:
                     existing.term.paste_text(chats.prompt(note))
                 return
             argv = chats.command(provider,target,note,self.path)
             title = target.title[:48] if target else ''
-            d.destroy()
+            d.close()
             if picker and target and picker[0] in self.sessions:
                 self.replace_picker(*picker,argv,target,title)
                 return
@@ -1661,7 +1699,7 @@ class Project(Gtk.ApplicationWindow):
             elif not shutil.which(provider):
                 hint.set_text(f'{provider} is unavailable on PATH')
             else:
-                d.destroy()
+                d.close()
                 self.new(chats.command(provider,note=note.path,project=self.path),title=note.title[:48])
 
         def activate(row,share=False):
@@ -1809,6 +1847,10 @@ class Project(Gtk.ApplicationWindow):
         self.confirm('End this terminal?', detail, lambda n:owner.remove(s) if n==2 and s in owner.sessions else None)
 
     def confirm(self, title, detail, action, project=False):
+        if self.dialog:
+            self.dialog.present()
+            return
+        self.dismiss_panels()
         d = Gtk.MessageDialog(transient_for=self, modal=True, text=title, secondary_text=detail)
         self.dialog = d
         d.add_button('Cancel',0)
@@ -1824,25 +1866,33 @@ class Project(Gtk.ApplicationWindow):
         d.present()
 
     def popup(self, title, w=500, h=-1):
+        self.dismiss_panels()
         d = Gtk.Window(transient_for=self, modal=True, title=title, default_width=w,
                        default_height=h, destroy_with_parent=True)
+        self.panel_window = d
+        def closed(*_):
+            if self.panel_window is d:
+                self.panel_window = None
+            d.hide()
+            d.set_transient_for(None)
+            # Allow pending input-method callbacks to finish on the
+            # still-realized X11 surface, as for the switcher below.
+            GLib.timeout_add(250,d.destroy)
+            return True
+        d.connect('close-request',closed)
         panel = box(True,spacing=9)
         panel.add_css_class('panel')
         d.set_child(panel)
         keys = Gtk.EventControllerKey()
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        keys.connect('key-pressed', lambda _,k,*a: (d.destroy() or True) if k==Gdk.KEY_Escape else False)
+        keys.connect('key-pressed', lambda _,k,code,mods: (d.close() or True)
+                     if k==Gdk.KEY_Escape else self.panel_shortcut(k,mods))
         d.add_controller(keys)
         return d, panel, keys
 
     def switch(self, attention=False):
-        self.action_request = None
-        if self.reader:
-            self.dismiss_reader()
-        if self.action_list is not None:
-            self.dismiss_actions()
-        if self.switch_results is not None:
-            self.dismiss_switch()
+        self.dismiss_panels()
+        self.showing_attention = attention
         # Keep the initiating window focused throughout activation.
         self.shade = shade = box(True)
         shade.add_css_class('shade')
@@ -2001,7 +2051,12 @@ class Project(Gtk.ApplicationWindow):
     def dismiss_switch(self):
         self.update_results = self.switch_results = self.move_switch = None
         self.overlay.get_child().set_sensitive(True)
-        self.overlay.remove_overlay(self.shade)
+        # IBus creates an input context asynchronously. Detaching a focused
+        # search field in that same frame can leave its X11 callback with
+        # no surface. Hide now and let GTK drain the pending callbacks.
+        shade = self.shade
+        shade.hide()
+        GLib.timeout_add(250,self.overlay.remove_overlay,shade)
         self.shade = None
         if self.active:
             self.composer.focus_input() if self.composer else self.active.term.grab_focus()
@@ -2027,6 +2082,7 @@ class Project(Gtk.ApplicationWindow):
         self.choose(False)
 
     def choose(self, folder):
+        self.dismiss_panels()
         picker = Gtk.FileDialog(initial_folder=Gio.File.new_for_path(str(self.path)))
         def done(p, result):
             try:
@@ -2065,15 +2121,7 @@ class Project(Gtk.ApplicationWindow):
         self.show_reader(Path(path).name,child)
 
     def show_reader(self,title,child,response_text=None):
-        parent = next((w for w in Gtk.Window.list_toplevels()
-                       if w.get_transient_for()==self and w.get_visible() and w.get_modal()),None)
-        if parent:
-            d,panel,_ = self.popup(title,820,630)
-            d.set_transient_for(parent)
-            panel.append(Gtk.ScrolledWindow(child=child,vexpand=True))
-            d.present()
-            return
-        self.dismiss_layers()
+        self.dismiss_panels()
         self.response_text = response_text
         self.reader = shade = box(True)
         shade.add_css_class('shade')
@@ -2121,9 +2169,18 @@ class Project(Gtk.ApplicationWindow):
         GLib.timeout_add(2600,expire)
 
     def dismiss_layers(self):
-        self.action_request = None
+        self.dismiss_panels()
         if self.composer:
             self.dismiss_compose()
+
+    def dismiss_panels(self):
+        # One transient surface per project. The underlying agent, draft,
+        # scroll position and CLI-owned interactive prompts stay intact.
+        self.action_request = None
+        if self.composer:
+            self.composer.appearance.popdown()
+        if self.panel_window:
+            self.panel_window.close()
         if self.reader:
             self.dismiss_reader()
         if self.action_list is not None:
@@ -2238,6 +2295,44 @@ class Project(Gtk.ApplicationWindow):
         finally:
             s._navigating_history = False
         return True
+
+    def voice_action(self,action):
+        view,s = self.composer,self.active
+        if not view or view.session is not s or view.brand.provider not in VOICE_KEYS:
+            return
+        if (s.direct or s.sending or view.voice.state or not s.agent_active()
+                or s.brand!=view.brand or s.call_pending):
+            return
+        provider = s.brand.provider
+        screen = s.screen()
+        if approvals.parse(screen) or s.state=='approval':
+            self.notice('Answer the current prompt before using voice controls.')
+            return
+        live = voice_status(provider,screen)
+        if bool(live)!=(action!='start'):
+            self.notice('Voice controls changed. Check the current call status.')
+            return
+        if action=='start' and (s.draft.get_char_count() or s.dropped or view.attachments.pending
+                                or not interface.prompt_is_empty(screen,s.cursor_line(),s.brand)):
+            self.notice('Start a voice call with an empty prompt.')
+            return
+        # Only forward the requested key to the verified foreground process.
+        # Never retry a toggle automatically, as that could reopen a microphone.
+        s.term.feed_child(VOICE_KEYS[provider][action])
+        s.call_pending = token = GLib.get_monotonic_time()
+        view.indicator()
+        def check():
+            if s.call_pending!=token or s not in self.sessions:
+                return False
+            s.call_pending = 0
+            if s.update():
+                self.app.refresh()
+            if self.composer and self.active is s:
+                self.composer.indicator()
+                if action=='start' and not s.call:
+                    self.notice('Voice unconfirmed. Check the CLI for availability or use /voice stop.')
+            return False
+        GLib.timeout_add(3000 if action=='start' else 450,check)
 
     def stop_live(self):
         s = self.active
@@ -2484,7 +2579,7 @@ class Project(Gtk.ApplicationWindow):
         panel.append(entry)
         def save(*_):
             s.alias = entry.get_text().strip()
-            d.destroy()
+            d.close()
             self.app.refresh()
         entry.connect('activate',save)
         panel.append(button('Save',save))
@@ -2605,6 +2700,8 @@ class Project(Gtk.ApplicationWindow):
         panel.append(label('Ctrl +  /  −  /  0     Zoom in, out, reset'))
         panel.append(label('Ctrl C     Copy selection or send Ctrl C to the agent'))
         panel.append(label('Ctrl Shift D     Start or stop local dictation'))
+        panel.append(label('Codex     F8 voice call / end · F9 mute'))
+        panel.append(label('Antigravity     F6 voice call / mute · Esc end'))
         panel.append(label(f'Relay {VERSION}','version'))
         d.present()
 
@@ -2641,6 +2738,9 @@ class Relay(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        theme.add_search_path(str(ROOT/'icons'))
+        Gtk.Window.set_default_icon_name('relay')
         settings = Gtk.Settings.get_default()
         settings.set_property('gtk-interface-color-scheme', Gtk.InterfaceColorScheme.DARK)
         # Keep the grid pixel-aligned, but don't snap glyph outlines past

@@ -10,6 +10,37 @@ COLORS = {'working': '#86baff', 'approval': '#ffbe77', 'waiting': '#ebd58d',
 AGENTS = {'codex': 'Codex', 'claude': 'Claude Code', 'gemini': 'Gemini',
           'opencode': 'OpenCode', 'aider': 'Aider', 'agy': 'Antigravity'}
 
+# Default terminal function-key sequences. The provider owns the audio, the
+# conversation and the actual call state. No slash command is auto-submitted.
+VOICE_KEYS = {
+    'codex': {'start': b'\x1b[19~', 'mute': b'\x1b[20~', 'end': b'\x1b[19~'},
+    'agy': {'start': b'\x1b[17~', 'mute': b'\x1b[17~', 'end': b'\x1b'},
+}
+
+
+def voice_status(provider,screen):
+    """Read live controls, never a past 'conversation started' transcript message."""
+    if provider not in VOICE_KEYS:
+        return None
+    rows = [line.strip().lower() for line in screen.splitlines() if line.strip()][-7:]
+    # Use only the area below the last prompt. Some narrow layouts omit it.
+    start = next((i+1 for i in reversed(range(len(rows))) if rows[i][0] in '›❯>'),None)
+    footer = ' '.join(rows[start:] if start is not None else rows[-2:])
+    if provider=='agy':
+        if not (re.search(r'\blive\s+\d+:\d+',footer) and
+                re.search(r'\b(?:f6\s+(?:un)?mute|esc\s+hang up)\b',footer)):
+            return None
+    elif not (re.search(r'\bvoice\s+(?:[●◉○•]\s*)?(?:listen|muted|heard|connect|speaking|thinking|live|mic)',footer)
+              or re.search(r'(?:f9\s+(?:un)?mute|(?:un)?mute\s+.*?/voice stop)',footer)
+              or start is not None and '/voice stop' in footer):
+        return None
+    if re.search(r'\b(?:muted|unmute)\b',footer):
+        return 'Muted'
+    for word in ('connecting','speaking','thinking','listening','listen','heard'):
+        if re.search(r'\b'+word+r'\b',footer):
+            return 'Listening' if word=='listen' else word.capitalize()
+    return 'Live'
+
 def foreground(pid):
     stat = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     group = int(stat[5])
