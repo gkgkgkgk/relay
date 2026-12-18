@@ -23,7 +23,7 @@ One local MCP server that Claude Code, Codex and Antigravity all connect to. Rel
 Agents use the same terminals you do: they read them, type into them, and run servers and builds there instead of in the background, so you can see, rerun or stop them yourself.
 
 - Done: `read_tab` and `send_to_tab`, and `open_tab` with run. The first time an agent views or uses a terminal, Relay asks you, with Deny focused. Each link between a thread and a terminal is Off, View or Run. You set it from a small pill in the terminal's corner or from the agent's Relay chip, and it applies from the agent's next call. After a no, the agent can't ask again. The pill brightens while an agent reads or types, and the sidebar marks the terminal. A link ends when its agent process stops.
-- Left: you can't share a terminal with an agent before it asks.
+- Done: sharing a terminal before the agent asks. The chip's Terminals tab lists every terminal in the project, and the ones not shared yet open the same choices. Off before asking means the agent can't ask.
 - Dropped: waiting for a pattern, such as a server's "ready on port". The agent already decides when to look again with `read_tab`, which is enough.
 
 ### Show a display

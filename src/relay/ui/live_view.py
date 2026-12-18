@@ -203,6 +203,7 @@ class LiveView(Gtk.Box):
         self.relay_fresh = None
         self.relay_page = None      # the tab the user last looked at
         self.relay_want = None      # the tab a click on the chip asked for
+        self.relay_picked = None    # the tab the user last chose, not one drawn first
         self.relay_rows = {}        # tab -> [(row widget, kind, thing)]
         self.relay_tabs = {}        # tab -> its toggle in the segment bar
         self.relay_cursor = -1      # the row the keys are on; -1 is the tab bar
@@ -1031,7 +1032,9 @@ class LiveView(Gtk.Box):
                 self.relay_choosing = thing
                 self.render_relay(force=True)
                 choices = [i for i,(_r,k,t) in enumerate(self.relay_rows_here()) if k=='choice']
-                current = [i for i in choices if self.relay_rows_here()[i][2][1]==thing.level]
+                # Not shared yet: the cursor starts on View, the likely choice.
+                want = thing.level if thing.shared else 'view'
+                current = [i for i in choices if self.relay_rows_here()[i][2][1]==want]
                 self.relay_cursor = (current or choices)[0]-1
                 self.move_relay(1)
             elif kind=='choice':
@@ -1042,11 +1045,12 @@ class LiveView(Gtk.Box):
                     link.term.window.select(link.term)
                     return True
                 at = self.relay_cursor
-                if choice!=link.level:
+                if choice!=link.level or not link.shared:
                     self.window.app.connection.set_level(link.agent,link.term,choice)
                 self.render_relay(force=True)
                 rows = self.relay_rows_here()
-                self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if t is link),min(at,len(rows)-1))
+                self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows)
+                                          if k=='terminal' and t.key==link.key),min(at,len(rows)-1))
                 self.move_relay(0)
             else:
                 row.set_expanded(not row.get_expanded())
@@ -1061,7 +1065,7 @@ class LiveView(Gtk.Box):
         self.relay_choosing = None
         self.render_relay(force=True)
         rows = self.relay_rows_here()
-        self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if t is link),0)
+        self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if k=='terminal' and t.key==link.key),0)
         self.move_relay(0)
         return True
 
@@ -1104,14 +1108,14 @@ class LiveView(Gtk.Box):
                 row = link_ui.link_row(conn,l,self.session,pop,focusable=False)
                 row.add_css_class('relay-row')
                 rows.append((row,'terminal',l))
-                if self.relay_choosing is l:
+                if self.relay_choosing is not None and self.relay_choosing.key==l.key:
                     for choice,text in (('off','Off  ·  it can\'t see this terminal'),
                                         ('view','View  ·  it can read it'),
                                         ('run','Run  ·  it can read it and type into it'),
                                         ('go',f'Go to {l.term.title}')):
                         line = Gtk.Box(spacing=8)
                         line.add_css_class('relay-choice')
-                        tick = Gtk.Label(label='●' if choice==l.level else '',width_chars=2)
+                        tick = Gtk.Label(label='●' if l.shared and choice==l.level else '',width_chars=2)
                         tick.add_css_class('choice-tick')
                         line.append(tick)
                         line.append(Gtk.Label(label=text,xalign=0,hexpand=True))
@@ -1153,11 +1157,13 @@ class LiveView(Gtk.Box):
         calls = self.session.relay_calls
         conn = self.window.app.connection
         linked = [l for l in conn.links_of(self.session) if l.agent is self.session] if conn else []
+        if conn and self.brand:
+            linked += conn.unshared(self.session)     # share one before the agent asks
         displays = self.session.displays
         unseen = sum(not d['seen'] for d in displays)
-        on = [l for l in linked if l.level!='off']
+        on = [l for l in linked if l.shared and l.level!='off']
         self.relay_button.set_visible(bool(calls or linked or displays))
-        shown = (len(calls),tuple((l.term.tab_id,l.level,l.term.title) for l in linked),
+        shown = (len(calls),tuple((l.term.tab_id,l.level,l.shared,l.term.title) for l in linked),
                  len(displays),unseen)
         if not (calls or linked or displays) or shown==self.relay_shown and not force:
             return
@@ -1172,8 +1178,10 @@ class LiveView(Gtk.Box):
         def plural(n,word):
             return f'{n} {word}{"s" if n!=1 else ""}'
         tip = [plural(len(calls),'call')] if calls else []
-        if linked:
+        if on:
             tip.append(plural(len(on),'terminal'))
+        elif linked:
+            tip.append('share a terminal')
         if displays:
             tip.append(plural(len(displays),'thing')+' shown'+(f', {unseen} new' if unseen else ''))
         self.relay_button.set_tooltip_text(f'{self.brand.name} and Relay · '+' · '.join(tip)+'  ·  Ctrl Shift S')
@@ -1186,7 +1194,7 @@ class LiveView(Gtk.Box):
         self.relay_rows,self.relay_tabs = pages,{}
         first = None
         icons = {'shown':'display','terminals':'terminal','calls':'relay-mark'}
-        names = {'shown':'Shown to you','terminals':'Terminals it may use','calls':'Calls to Relay'}
+        names = {'shown':'Shown to you','terminals':'Terminals  ·  share one with Enter','calls':'Calls to Relay'}
         for name,rows in pages.items():
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
             for row,_kind,_thing in rows:
@@ -1195,7 +1203,8 @@ class LiveView(Gtk.Box):
             tab = Gtk.ToggleButton(focusable=False,tooltip_text=names[name])
             face = Gtk.Box(spacing=5)
             face.append(Gtk.Image(file=str(ICONS/f'{icons[name]}.svg'),pixel_size=12))
-            face.append(Gtk.Label(label=str(sum(k!='choice' for _r,k,_t in rows))))
+            face.append(Gtk.Label(label=str(sum(k=='shown' or k=='call' or k=='terminal' and t.shared
+                                                for _r,k,t in rows))))
             if name=='shown' and unseen:
                 dot = Gtk.Label(label='•')
                 dot.add_css_class('unseen-dot')
@@ -1209,6 +1218,8 @@ class LiveView(Gtk.Box):
                 if tab.get_active():
                     stack.set_visible_child_name(name)
                     self.relay_page = name
+                    if self.relay_button.get_active():
+                        self.relay_picked = name
                     title.set_text(names[name])
             tab.connect('toggled',chosen)
             bar.append(tab)
@@ -1223,8 +1234,9 @@ class LiveView(Gtk.Box):
         # Open on what matters now: something new to see, else where the user last was.
         # While it's open, the user's tab stays put.
         open_now = self.relay_button.get_active()
-        page = (self.relay_page if self.relay_page in pages and (open_now or not unseen)
-                else 'shown' if unseen else next(iter(pages)))
+        page = (self.relay_page if self.relay_page in pages and open_now
+                else 'shown' if unseen and 'shown' in pages
+                else self.relay_picked if self.relay_picked in pages else next(iter(pages)))
         self.relay_page = None
         self.relay_tabs[page].set_active(True)
         if self.relay_page!=page:      # a lone tab is already active

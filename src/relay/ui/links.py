@@ -30,14 +30,15 @@ def level_switch(conn,link,focusable=True):
     group.add_css_class('link-switch')
     first = None
     for level,name in LEVEL_NAMES.items():
-        b = Gtk.ToggleButton(label=name,active=link.level==level,focusable=focusable)
+        shared = getattr(link,'shared',True)
+        b = Gtk.ToggleButton(label=name,active=shared and link.level==level,focusable=focusable)
         b.set_tooltip_text(f'{agent_name(link)} {LEVEL_HELP[level]}')
         if first is None:
             first = b
         else:
             b.set_group(first)
         def toggled(b,level=level):
-            if b.get_active() and link.level!=level:
+            if b.get_active() and (link.level!=level or not getattr(link,'shared',True)):
                 conn.set_level(link.agent,link.term,level)
         b.connect('toggled',toggled)
         group.append(b)
@@ -62,6 +63,8 @@ def link_row(conn,link,here,popover=None,focusable=True):
         row.append(mark(other.brand,'medium'))
     what = (LEVEL_HELP[link.level] if other is link.agent else
             {'off':'Off','view':'Can read it','run':'Can read it and type into it'}[link.level])
+    if not getattr(link,'shared',True):
+        what = 'Not shared yet  ·  Enter to share it'
     row.append(label(other.title,'link-name',hexpand=True,valign=Gtk.Align.CENTER,width_chars=12,
                      max_width_chars=26,tooltip_text=f'{other.title} · {what}'))
     row.append(level_switch(conn,link,focusable))

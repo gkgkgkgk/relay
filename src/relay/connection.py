@@ -121,6 +121,11 @@ class Link:
     level: str
     used: float = 0.0
     process: tuple = None     # the agent's process when linked: the thread
+    shared: bool = True       # False: a terminal offered in the chip, not linked yet
+
+    @property
+    def key(self):
+        return (self.agent.tab_id,self.term.tab_id)
 
     def alive(self):
         """A link lasts as long as both tabs, and the agent process it was made with."""
@@ -171,7 +176,8 @@ AGENT_NOTE = ('You are running inside Relay, a terminal app, and its MCP server 
               'send_to_tab types into one. Run servers, watchers and long builds the user may want to '
               'see or stop in a Relay terminal, with open_tab and run, rather than in the background. '
               'Relay asks the user before you first view or use a terminal; if they say no, do not '
-              'ask again unless they bring it up. To show the user a chart, diff, screenshot or plan, '
+              'ask again unless they bring it up. The user may also share a terminal with you '
+              'first: list_tabs shows your_access. To show the user a chart, diff, screenshot or plan, '
               'use show; save files made only for that in $RELAY_SCRATCH, which lasts as long as the '
               'chat, unless the user asks to keep them.')
 
@@ -455,6 +461,12 @@ class Connection:
     def link(self,agent,term):
         self.prune()
         return self.links.get((agent.tab_id,term.tab_id))
+
+    def unshared(self,agent):
+        """The project's terminals this agent has no link to, as links not yet
+        made, so the user can share one before the agent asks."""
+        return [Link(agent,s,'off',shared=False) for s in agent.window.sessions
+                if not s.brand and s is not agent and not self.link(agent,s)]
 
     def links_of(self,session):
         """Links where this tab is the agent or the terminal."""

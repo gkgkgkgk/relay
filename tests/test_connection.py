@@ -375,9 +375,9 @@ class Links(unittest.TestCase):
             self.asked.append((term,level,command,answer))
             return lambda: answer(None)
         window.ask_link = ask_link
-        self.agent = NS(window=window,tab_id=1,title='fix sidebar',brand=NS(name='Claude Code'),
+        self.agent = NS(window=window,tab_id=1,title='fix sidebar',brand=NS(name='Claude Code'),state='idle',opened_by=None,
                         relay_calls=[],opened_tabs=[],cwd=Path('/tmp'))
-        self.term = NS(window=window,tab_id=2,title='dev server',brand=None,pid=None)
+        self.term = NS(window=window,tab_id=2,title='dev server',brand=None,pid=None,opened_by=None)
         window.sessions += [self.agent,self.term]
         self.conn = connection.Connection.__new__(connection.Connection)
         self.conn.links,self.conn.asks,self.conn.asking,self.conn.refreshing = {},[],None,[]
@@ -429,6 +429,22 @@ class Links(unittest.TestCase):
         self.assertEqual(self.asked,[])
         self.conn.set_level(self.agent,self.term,'view')      # The user turns it back on.
         self.assertEqual(self.read()[0]['output'],'output')
+
+    def test_the_user_can_share_a_terminal_before_the_agent_asks(self):
+        offered = self.conn.unshared(self.agent)
+        self.assertEqual([(l.term,l.shared) for l in offered],[(self.term,False)])
+        self.assertEqual(self.conn.list_tabs(self.agent,{})['tabs'][1]['your_access'],'not asked')
+        self.conn.set_level(self.agent,self.term,'view')
+        self.assertEqual(self.conn.unshared(self.agent),[])
+        self.assertEqual(self.conn.list_tabs(self.agent,{})['tabs'][1]['your_access'],'view')
+        self.assertEqual(self.read()[0]['output'],'output')
+        self.assertEqual(self.asked,[])                        # Already shared: no question.
+
+    def test_off_before_asking_means_it_cannot_ask(self):
+        self.conn.set_level(self.agent,self.term,'off')
+        with self.assertRaises(PermissionError):
+            self.read()
+        self.assertEqual(self.asked,[])
 
     def test_view_does_not_allow_typing(self):
         self.conn.set_level(self.agent,self.term,'view')

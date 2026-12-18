@@ -1145,6 +1145,10 @@ class Project(Gtk.ApplicationWindow):
             self.dismiss_layers()
             self.wall.build()
         self.wall.sync()
+        # Chips offer the project's terminals: a tab opening or closing changes them.
+        for view in [t.live for t in self.wall.tiles if t.live]+[self.composer]:
+            if view is not None and view.session in self.sessions:
+                view.render_relay()
         if self.composer and self.active.brand!=self.composer.brand:
             self.dismiss_compose()
         elif self.composer and (self.active.state=='approval' or self.active.direct):
