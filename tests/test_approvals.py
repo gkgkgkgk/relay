@@ -62,6 +62,49 @@ class Approvals(unittest.TestCase):
         self.assertEqual(approvals.steps(menu, 3), [approvals.DOWN, approvals.DOWN])
         self.assertEqual(approvals.steps(menu, 1), [])
 
+    def test_codex_reason_and_command_stay_in_card(self):
+        screen = 'Earlier answer\n'+CODEX.replace('  $','  Reason: May I run the tests?\n\n  $')
+        menu = approvals.parse(screen)
+        self.assertEqual(menu.question,'Would you like to run the following command?')
+        self.assertEqual(menu.context,'Reason: May I run the tests?\n$ cargo test --all')
+        self.assertEqual(screen.splitlines()[:menu.start],['Earlier answer',''])
+
+    def test_codex_long_prefix_keeps_three_real_options(self):
+        prefix = 'commands that start with `cargo test' + ''.join(
+            f'\n     --package crate-{n}' for n in range(7)) + '`'
+        screen = CODEX.replace('this command',prefix)
+        menu = approvals.parse(screen)
+        self.assertEqual(menu.kind,'approval')
+        self.assertEqual([o.short for o in menu.options],['Yes','Always','No'])
+        self.assertIn('crate-6',menu.options[1].label)
+        moved = approvals.parse(screen.replace('› 1.', '  1.').replace('  3. No','› 3. No'))
+        self.assertEqual(moved.signature,menu.signature)
+        self.assertEqual(moved.selected.number,3)
+        self.assertIsNone(approvals.parse(screen+'\n› '))
+
+    def test_codex_questions_notes_and_free_text(self):
+        from relay.agents import parsing
+        from relay.ui.live_view import menu_header,picker_notes
+        head = 'Previous answer\n  Question 1/2 (2 unanswered)\n  Choose a\n  location.\n\n'
+        choices = '  › 1. Home    Local folder\n    2. Other   Shared folder\n\n'
+        footer = 'enter to submit answer | ←/→ to navigate questions | esc to interrupt'
+        for body,field,count in [(choices+'  tab to add notes | ',None,2),
+                                 (choices+'  › Office 42\n\n  tab or esc to clear notes | ','Office 42',2),
+                                 ('  › My choice 2\n\n  ','My choice 2',0)]:
+            screen = head+body+footer
+            menu = approvals.parse(screen)
+            self.assertIsNotNone(menu)
+            self.assertEqual(menu.kind,'question')
+            self.assertEqual(menu.answer,field)
+            self.assertEqual(len(menu.options),count)
+            self.assertEqual(menu_header(menu,screen,None),('Choose a location.','',1))
+            self.assertFalse(picker_notes(menu,screen))
+            self.assertFalse(parsing.cli_owns_screen(screen,None,parsing.BRANDS['codex']))
+            self.assertIsNone(approvals.parse(screen+'\n› '))
+        self.assertEqual(approvals.parse(head+choices+footer).selected.number,1)
+        timed = (head+choices+footer).replace('unanswered)','unanswered) · auto-resolves in 20s')
+        self.assertEqual(approvals.parse(timed).signature,approvals.parse(timed.replace('20s','19s')).signature)
+
     def test_moved_selection(self):
         menu = approvals.parse(CODEX.replace('› 1.', '  1.').replace('  2. Yes, and', '› 2. Yes, and'))
         self.assertEqual(menu.selected.number, 2)
@@ -159,3 +202,60 @@ class Approvals(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+RULE = '▔'*100
+MODEL = '\n'.join([
+    "  Should I cut the bullet now? Or do you want to rewrite it?",
+    "",
+    "✻ Brewed for 10s · done 10:36 AM",
+    RULE,
+    "  Select model",
+    "  Your pick is the default for new sessions. For other models, use --model.",
+    "",
+    "    1.  Default (recommended)  Opus 5.5 · Best for everyday, complex tasks",
+    "{2}2.  Opus 5.5 ✔             For complex work and everyday tasks",
+    "    3.  Sonnet 5.5             Most efficient for simpler tasks",
+    "    4.  Fable 5.2              For your toughest challenges",
+    "    5.  Haiku 5.5              Fastest for quick answers",
+    "{more}{arrow}   More models",
+    "{extra}",
+    "  ● High effort ←/→ to adjust",
+    "",
+    "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel",
+])
+
+
+def model_screen(on_more=False, expanded=False):
+    extra = '\n'.join(f'    {n}.  Model {n}              Older' for n in range(6, 9)) if expanded else ''
+    return (MODEL.replace('{2}', '    ' if on_more else '  ❯ ')
+            .replace('{more}', '  ❯ ' if on_more else '    ').replace('{arrow}', '▾' if expanded else '▸')
+            .replace('{extra}', extra))
+
+
+class ClaudePickers(unittest.TestCase):
+    def test_a_row_that_opens_more_options_is_an_option(self):
+        menu = approvals.parse(model_screen())
+        self.assertEqual([o.number for o in menu.options], [1, 2, 3, 4, 5, 5.5])
+        self.assertEqual(menu.selected.number, 2)
+        self.assertFalse(menu.options[-1].explicit_number)
+        menu = approvals.parse(model_screen(on_more=True))
+        self.assertEqual(menu.selected.label, '▸ More models')
+        self.assertEqual(approvals.steps(menu, 2), [approvals.UP]*4)
+        menu = approvals.parse(model_screen(on_more=True, expanded=True))
+        self.assertEqual([o.number for o in menu.options], [1, 2, 3, 4, 5, 5.5, 6, 7, 8])
+
+    def test_the_title_comes_from_inside_the_picker(self):
+        menu = approvals.parse(model_screen())
+        self.assertEqual(menu.question, 'Select model')
+        self.assertNotIn('Brewed', menu.context)
+
+    def test_an_echoed_command_above_the_picker_is_not_its_cursor(self):
+        screen = '\n'.join(["❯ /resume", "  ⎿  Resume cancelled", RULE, "  Theme",
+                            "  Choose the text style that looks best with your terminal", "",
+                            "      Auto (match terminal)", "  ❯ ✔ Dark mode", "      Light mode", "",
+                            "  ↑/↓ to navigate · enter to select · esc to cancel"])
+        menu = approvals.parse(screen)
+        self.assertEqual(menu.question, 'Theme')
+        self.assertEqual(len(menu.options), 3)
+        self.assertEqual(menu.selected.label, '✔ Dark mode')

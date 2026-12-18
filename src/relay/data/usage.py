@@ -10,7 +10,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 
@@ -25,6 +27,7 @@ class Meter:
     severity: str = 'normal'  # normal | warn | crit
     # The window reset after this reading, so the percentage no longer applies.
     stale: bool = False
+    reset_at: float = 0
 
     def percent_labels(self):
         # Avoid implying a reset or exhaustion just because a value rounded.
@@ -100,8 +103,8 @@ def _severity(pct):
 def _meter(label, pct, reset_ts, now):
     """A quota meter. A reading taken before its window reset is marked stale."""
     if reset_ts and reset_ts <= now:
-        return Meter(label, pct, 'Reset since this reading', 'normal', True)
-    return Meter(label, pct, format_reset(reset_ts, now), _severity(pct))
+        return Meter(label, pct, 'Reset since this reading', 'normal', True, reset_ts)
+    return Meter(label, pct, format_reset(reset_ts, now), _severity(pct), False, reset_ts or 0)
 
 
 def _window_label(minutes):
@@ -407,7 +410,64 @@ def _agy_exhausted(root, now):
     return None
 
 
-def read_agy(home=None, now=None, readings=()):
+AGY_WINDOWS = {'5h':'5-hour session','weekly':'7-day weekly'}
+
+
+def agy_account(run=None, timeout=20):
+    """Antigravity's own quota report, from `agy usage --json`: no chat and no
+    prompt. A list of (label, remaining fraction, reset timestamp or None)."""
+    if run is None:
+        exe = shutil.which('agy')
+        if not exe:
+            return None
+        def run():
+            out = subprocess.run([exe,'--log-file',os.devnull,'usage','--json'],capture_output=True,text=True,
+                                 timeout=timeout,stdin=subprocess.DEVNULL,env={**os.environ,'NO_COLOR':'1'})
+            return out.stdout if out.returncode==0 else ''
+    try:
+        data = json.loads(run() or 'null')
+        groups = data['command']['data']['groups']
+    except (OSError,subprocess.SubprocessError,ValueError,TypeError,KeyError):
+        return None
+    found = []
+    for group in groups if isinstance(groups,list) else ():
+        name = re.sub(r'(?i)\s+models?$','',str(group.get('name') or '')).strip() if isinstance(group,dict) else ''
+        buckets = [b for b in group.get('buckets') or () if isinstance(b,dict)] if name else []
+        for bucket in sorted(buckets,key=lambda b: list(AGY_WINDOWS).index(b.get('window'))
+                             if b.get('window') in AGY_WINDOWS else 9):
+            left = bucket.get('remaining_fraction')
+            if not isinstance(left,(int,float)) or not 0<=left<=1:
+                continue
+            window = AGY_WINDOWS.get(bucket.get('window'),str(bucket.get('name') or 'Limit'))
+            found.append((f'{name} · {window}',float(left),_parse_iso(bucket.get('reset_time'))))
+    return found or None
+
+
+def _account_file():
+    return _state_file().with_name('agy-account.json')
+
+
+def _remember_account(meters, now):
+    try:
+        path = _account_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as tmp:
+            json.dump({'seen':now,'meters':meters},tmp)
+        os.replace(tmp.name,path)
+    except OSError:
+        pass
+
+
+def _remembered_account():
+    try:
+        data = json.loads(_account_file().read_text())
+        meters = [(str(l),float(f),float(r) if r is not None else None) for l,f,r in data['meters']]
+        return float(data['seen']),meters
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+
+
+def read_agy(home=None, now=None, readings=(), account=None):
     home = home or Path.home()
     now = time.time() if now is None else now
     root = home / '.gemini/antigravity-cli'
@@ -442,6 +502,26 @@ def read_agy(home=None, now=None, readings=()):
     else:
         usage.today_label = 'No local history found'
 
+    # Antigravity's own report, when Relay may ask for it: every model group.
+    if account is not None:
+        meters = account()
+        seen = now
+        if meters:
+            _remember_account(meters,now)
+        else:
+            kept = _remembered_account()
+            seen,meters = kept if kept else (now,None)
+        if meters:
+            for label,left,reset_ts in meters:
+                usage.meters.append(_meter(label,(1-left)*100,reset_ts,now))
+            age = int((now-seen)//60)
+            source = ('Quota from Antigravity' if age<1 else
+                      f'Quota from Antigravity, {age}m ago' if age<60 else
+                      f'Quota from Antigravity, {age//60}h ago' if age<1440 else
+                      f'Quota from Antigravity, {age//1440}d ago')
+            usage.note = ' · '.join(filter(None,(source,usage.note)))
+            return usage
+
     # Observation time belongs to the CLI update, never the Usage button.
     live = max(filter(None,readings),key=lambda r:r['seen'],default=None)
     reading = _remembered_agy()
@@ -457,7 +537,7 @@ def read_agy(home=None, now=None, readings=()):
         if reset_ts and not meter.stale and reading['reset'] >= 86400:
             # Antigravity rounds a long reset to whole days. Don't imply a clock time.
             meter = Meter(meter.label, meter.percent, f'resets in about {max(1, round((reset_ts - now) / 86400))}d',
-                          meter.severity)
+                          meter.severity, False, reset_ts)
         usage.meters.append(meter)
         if reading==live and now-reading['seen']<60:
             source = 'Quota from an open Antigravity tab'
@@ -477,7 +557,7 @@ def read_agy(home=None, now=None, readings=()):
     return usage
 
 
-def collect(live_sessions=(), home=None, now=None):
+def collect(live_sessions=(), home=None, now=None, fetch=True):
     """Collect unified usage across all supported harnesses plus live Relay tabs."""
     items = {}
     readings = {}
@@ -488,7 +568,10 @@ def collect(live_sessions=(), home=None, now=None):
     for provider,name,read in (('claude','Claude Code',read_claude),('codex','Codex',read_codex),
                                ('agy','Antigravity',read_agy)):
         try:
-            card = (read(home, now, readings.get('agy', ())) if provider == 'agy' else read(home, now))
+            # Not fetching: Antigravity's last report stands, so the page shows at once.
+            account = (agy_account if fetch else lambda: None) if home is None else None
+            card = (read(home, now, readings.get('agy', ()),account)
+                    if provider == 'agy' else read(home, now))
         except (OSError,ValueError,TypeError,AttributeError,KeyError,OverflowError,sqlite3.Error):
             card = HarnessUsage(provider,name,note='Local usage data unavailable')
         if not (card.meters or card.note or card.today_label or card.total_label):
@@ -496,3 +579,45 @@ def collect(live_sessions=(), home=None, now=None):
         card.live_tabs = len(readings.get(provider, ()))
         items[provider] = card
     return [items['claude'], items['codex'], items['agy']]
+
+
+NEAR_AT = 95        # percent of a limit used when Relay offers to hand off
+
+
+def agy_model():
+    """The model Antigravity starts with, from its settings."""
+    try:
+        data = json.loads((Path.home()/'.gemini/antigravity-cli/settings.json').read_text())
+        return str(data.get('model') or '')
+    except (OSError,ValueError,AttributeError):
+        return ''
+
+
+def limits(provider, agy_fetch=False):
+    """The limit meters of one harness, for the handoff offer. Claude Code
+    and Codex are read from local files; Antigravity only when asked, since
+    its report goes over the network."""
+    now = time.time()
+    if provider=='claude':
+        return read_claude(None, now).meters
+    if provider=='codex':
+        return read_codex(None, now).meters
+    if provider=='agy' and agy_fetch:
+        found = agy_account()
+        if found:
+            _remember_account(found,now)
+        return [_meter(label,(1-left)*100,reset,now) for label,left,reset in found] if found else None
+    return None
+
+
+def nearest(meters, model=''):
+    """The fullest current limit at or past NEAR_AT, or None. For Antigravity,
+    only the group the chat's model is in counts."""
+    best = None
+    for m in meters or ():
+        group = m.label.split(' · ')[0] if ' · ' in m.label else ''
+        if group and model and not any(w.lower() in model.lower() for w in re.split(r'\s+and\s+', group)):
+            continue
+        if not m.stale and m.percent>=NEAR_AT and (best is None or m.percent>best.percent):
+            best = m
+    return best

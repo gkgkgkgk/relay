@@ -26,6 +26,9 @@ BY_NAME = {b.name:b for b in BRANDS.values()}
 
 _RULE = re.compile(r'^[─━═╭╰╮╯┌└┐┘\s]{5,}$')
 _PROMPT = re.compile(r'^[❯›>]\s*(.*)$')
+_NAV_STRIP = re.compile(r'[↑↓]\s*(?:/\s*[↑↓]\s*)?(?:to\s+)?(?:navigate|move|select|scroll)|\bto navigate\b'
+                        r'|\besc(?:ape)?\s+(?:to\s+)?(?:cancel|close|go back|exit)\b'
+                        r'|\benter\s+(?:to\s+)?(?:confirm|select|save|view|expand|collapse|toggle)\b',re.I)
 _HINT = re.compile(r'^(?:Try ["“\']|Ask Codex\b|Type (?:a |your |/)|Press |Implement \{|Explain this codebase|Find and fix a bug|Write tests for |Summarize recent commits|Improve documentation in |Run /review\b)',re.I)
 _FOOTER = re.compile(r'^(?:\? for shortcuts|esc to interrupt|ctrl\+c to interrupt|shift\+tab to cycle|[◐◑◒◓○●]\s+\w+\s+·\s+/effort$|[⏵▶]+ .*?mode on|← for .*?shortcuts|(?:gpt-|o[1-9]-|codex-|claude-|gemini-).*?[·•]|\d+% context left)',re.I)
 _ART = re.compile(r'[\u2580-\u259f]{2,}|[╭╮╰╯┌┐└┘│]')
@@ -109,6 +112,14 @@ def prompt_row(screen,cursor=None):
         line = lines[n].strip()
         if _FOOTER.match(line) or _RULE.fullmatch(line):
             continue
+        if line.startswith('▔'):
+            # The top edge of a page or picker Claude drew over its input:
+            # a "❯ /plugin" above it is the transcript, not the prompt.
+            break
+        if _NAV_STRIP.search(line) and hint_row(line):
+            # Keys for moving through a list: what's above is a menu, and a
+            # highlighted "❯ item" in it is not the CLI's input.
+            break
         m = _PROMPT.fullmatch(line)
         if m:
             value = m[1].replace('\xa0',' ')
@@ -231,6 +242,14 @@ def cli_owns_screen(screen,cursor,brand):
     rows = [line.strip() for line in screen.splitlines() if line.strip()]
     if len(rows)<3:
         return False    # A blank or clearing frame between redraws.
+    if brand.provider=='claude' and claude_page(screen):
+        # Claude draws its pages and pickers in place of its input, under a
+        # ▔ edge. One taller than the pane loses its key hints off the
+        # bottom, but it's still open and still takes the keys.
+        menu = approvals.parse(screen)
+        if menu and not page_menu(menu,rows):
+            return False
+        return infer(screen) not in ('working','approval')
     # A sentence in a streamed answer can itself say "press Enter to ...".
     # Don't hand over the keyboard until we have a real navigation strip.
     edge = rows if len(rows)<=11 else rows[:3]+rows[-8:]
@@ -247,6 +266,18 @@ def cli_owns_screen(screen,cursor,brand):
     return infer(screen) not in ('working','approval')
 
 
+def claude_page(screen):
+    """Claude Code has a page or picker open: under its last ▔ edge there is
+    no input box, only the page."""
+    lines = screen.rstrip().splitlines()
+    edge = next((n for n in range(len(lines)-1, -1, -1) if lines[n].strip().startswith('▔')
+                 and set(lines[n].strip())=={'▔'} and len(lines[n].strip())>=12), None)
+    if edge is None:
+        return False
+    below = [l for l in lines[edge+1:] if l.strip()]
+    return bool(below) and not any(_RULE.fullmatch(l.strip()) for l in below)
+
+
 _PAGE_KEYS = re.compile(r'switch tabs|search|type to|to go back|to filter',re.I)
 
 
@@ -254,7 +285,7 @@ def page_menu(menu,rows):
     """A list that is really a CLI page, like Claude's /config: unnumbered
     rows under hints for tabs, search or going back. Relay draws it as the
     CLI's own screen, not as a question to answer."""
-    return (menu.kind!='approval' and not any(o.explicit_number for o in menu.options)
+    return (menu.kind=='choice' and not any(o.explicit_number for o in menu.options)
             and any(hint_row(r) and _PAGE_KEYS.search(r) for r in rows[-4:]))
 
 
@@ -589,8 +620,84 @@ def mask_images(text,refs):
     return re.sub(r'"(?:[^"\\]|\\.)*"',replace,text)
 
 
+
+# A line Relay adds under the tool row where an agent looked at images: the
+# numbers are their places in the chat's list. Private-use marks, so no
+# CLI's text can make one.
+SEEN_LINE = re.compile('^  ⎿  \ue0a0([0-9]+(?:,[0-9]+)*)\ue0a1$')
+_SEEN_KEYS = {}
+_TURN_ENDED = re.compile(r'^[─━ ·✻✳✽✶*]*(?:\w+ed for \d|compacted conversation|context compacted)',re.I)
+
+
+def _seen_key(text):
+    """Letters and digits only, as both the log and the screen have them: the
+    CLI draws Markdown without its marks and wraps lines where it likes."""
+    key = _SEEN_KEYS.get(text)
+    if key is None:
+        if len(_SEEN_KEYS)>8192:
+            _SEEN_KEYS.clear()
+        key = _SEEN_KEYS[text] = re.sub(r'[\W_]+','',re.sub(r'!?\[([^\]]*)\]\([^)]*\)',r'\1',text)).lower()
+    return key
+
+
+def mark_seen(text,items):
+    """Under the tool row where the agent looked at images, a line for them.
+    The row is the first one after what the agent (or you) last said before
+    looking; the newest are placed first, each above the one after it."""
+    if not items:
+        return text
+    groups = []
+    for n,item in enumerate(items):
+        if groups and groups[-1][0]==item.get('anchor'):
+            groups[-1][1].append(n)
+        else:
+            groups.append((item.get('anchor'),[n],item.get('next')))
+    rows = text.split('\n')
+    keys = [_seen_key(r) for r in rows]
+    after,cursor = {},len(rows)
+    for anchor,numbers,following in reversed(groups):
+        said = _seen_key(anchor or '')
+        then = _seen_key(following or '')
+        if len(said)<4:
+            continue
+        for r in range(cursor-1,-1,-1):
+            if not keys[r] or not said.endswith(keys[r]):
+                continue
+            # The end of what was said: enough of it to be sure.
+            joined,top = keys[r],r
+            while len(joined)<24 and len(joined)<len(said) and top>0 and keys[top-1] and said.endswith(keys[top-1]+joined):
+                top -= 1
+                joined = keys[top]+joined
+            if len(joined)<min(24,len(said)):
+                continue
+            # What was said next, if it's on screen, closes the space to look in.
+            # It may be where a newer look begins, so it can lie at the cursor.
+            stop = next((j for j in range(r+1,min(len(rows),cursor+1)) if keys[j] and len(then)>=4
+                         and then.startswith(keys[j]) and len(keys[j])>=min(12,len(then))),None)
+            limit = cursor if stop is None else min(stop,cursor)
+            tool = next((t for t in range(r+1,min(limit,r+4)) if rows[t].strip()),None)
+            ended = tool is not None and bool(_TURN_ENDED.match(rows[tool].strip()))
+            if ended:
+                tool = None                     # "Worked for 2m", "Compacted": the turn ended there
+            if tool is None and stop is None and not ended:
+                continue
+            end = r if tool is None else tool        # no tool row: the turn came from the log
+            while tool is not None and end+1<limit and end-tool<12 and rows[end+1].strip() and rows[end+1][:1] in ' \t':
+                end += 1
+            after[end] = numbers
+            cursor = top
+            break
+    if not after:
+        return text
+    out = []
+    for n,row in enumerate(rows):
+        out.append(row)
+        if n in after:
+            out.append('  ⎿  \ue0a0'+','.join(map(str,after[n]))+'\ue0a1')
+    return '\n'.join(out)
+
 _LIMIT = re.compile(r'^(?:[⚠!△]\ufe0f?\s*)?(?:(?:you(?:[\x27’]ve| have)?\s+)?(?:hit |reached |approaching )?(?:your |the )?(?:usage |rate |weekly |daily |session |5h |[0-9]+[- ]hour )?limits?\b|(?:less than |under )?\d+%\s+(?:of |context |left|remaining)|(?:context|tokens?|weekly|5h)\s*[:·]?\s*\d+%)',re.I)
-_META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brewed for|cooked for|churned for|thought for|elapsed|finished in|completed in|compacted conversation|context compacted|background terminal|ran \d+ commands?|explored \d+ files?)\b',re.I)
+_META = re.compile(r'^(?:[─━ ·✻✳✽✶*]+)?(?:worked for|baked for|brewed for|cooked for|churned for|thought for|elapsed|finished in|completed in|compacted conversation|context compacted|background terminal|ran \d+ commands?|explored \d+ files?|earlier in this chat|start of this chat)\b',re.I)
 
 
 def finished_turn(screen):
@@ -731,6 +838,7 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
     code = False
     diff = False
     in_user = False
+    blanks = 0
 
     def is_user_start(line):
         if provider=='agy' and line.lstrip().startswith('> '):
@@ -757,6 +865,7 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
                 colors[km] = c
 
     for index,line in enumerate(lines):
+        blanks = blanks+1 if provider=='codex' and not line.strip() else 0
         fence = line.lstrip().startswith(('```','~~~'))
         if fence:
             code = not code
@@ -777,6 +886,12 @@ def reflow_prose(text,columns=80,provider=None,colors=None,bg_lines=None):
                 out.append(line)
                 continue
             diff = False
+        # Codex leaves the space occupied by a tall approval blank when
+        # restoring its prompt. Compact padding in the display only.
+        if blanks>=3:
+            if blanks==3:
+                out[-2:] = ['']
+            continue
         if is_user_start(line):
             in_user = True
             out.append(line)
@@ -861,11 +976,12 @@ def readable(hexcode):
     return normalize_color(hexcode) is not None
 
 
-def line_styles(markup,spans=None):
-    """Extract per-line foreground colors and non-default background markers from VTE HTML."""
+def line_styles(markup,spans=None,backgrounds=None):
+    """Extract per-line foreground colors and non-default background markers from VTE HTML.
+    With backgrounds, also each such line's main background color."""
     fg_out = {}
     bg_out = set()
-    chars,fg_counts,bg_chars,total_chars = [],{},0,0
+    chars,fg_counts,bg_counts,bg_chars,total_chars = [],{},{},0,0
     offset = 0
     ranges = []
 
@@ -890,8 +1006,11 @@ def line_styles(markup,spans=None):
                     fg_out[text] = norm
         if len(text)>=1 and total_chars and bg_chars>=.5*total_chars:
             bg_out.add(text)
+            if backgrounds is not None:
+                backgrounds[text] = max(bg_counts.items(),key=lambda kv:kv[1])[0].lower()
         chars.clear()
         fg_counts.clear()
+        bg_counts.clear()
         bg_chars = total_chars = 0
 
     for text,fg,bg,bold,italic,underline in _styled_text(markup):
@@ -914,8 +1033,23 @@ def line_styles(markup,spans=None):
                 total_chars += weight
                 if bg and bg.lower() not in ('#111111','#000000'):
                     bg_chars += weight
+                    bg_counts[bg] = bg_counts.get(bg,0)+weight
     finish()
     return fg_out,bg_out
+
+
+def diff_shade(color):
+    """'added' or 'removed' for a line background a CLI paints green or red,
+    as Claude Code does for the lines of an edit; else None."""
+    found = re.fullmatch(r'#?([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})(?:[0-9a-fA-F]{2})?',color or '')
+    if not found:
+        return None
+    r,g,b = (int(x,16) for x in found.groups())
+    if r>=24 and r>1.4*g and r>1.3*b:
+        return 'removed'
+    if g>=24 and g>1.25*r and g>=.9*b:
+        return 'added'
+    return None
 
 
 def line_colors(markup):
@@ -929,9 +1063,14 @@ class Scrollback:
         self.previous = []
         self.history = []
         self.discarded = 0
+        self.prepended = 0      # times earlier turns came from the log, above the rest
         self.columns = None
         self.position = None
         self.top = self.checked = None
+
+    def prepend(self,lines):
+        self.history[:0] = lines
+        self.prepended += 1
 
     def capture(self,text,columns,displaced=None):
         lines = text.splitlines()
@@ -1012,3 +1151,139 @@ class Scrollback:
     def update(self,text,columns):
         self.capture(text,columns)
         return '\n'.join(self.history+text.splitlines())
+
+
+_OPEN_FENCE = re.compile(r'^\s*(```+|~~~+)\s*([\w+#.-]*)')
+
+
+def code_blocks(replies):
+    """The fenced code blocks of an agent's replies, as Markdown has them:
+    (language, lines). The CLIs draw them without their fences."""
+    blocks = []
+    for reply in replies:
+        lang,fence,lines = None,None,[]
+        for line in (reply or '').split('\n'):
+            if fence is None:
+                found = _OPEN_FENCE.match(line)
+                if found:
+                    fence,lang,lines = found[1],found[2].lower(),[]
+                    indent = len(line)-len(line.lstrip())
+            elif line.strip().startswith(fence[:3]) and not line.strip().strip(fence[0]):
+                while lines and not lines[-1].strip():
+                    lines.pop()
+                while lines and not lines[0].strip():
+                    lines.pop(0)
+                if any(l.strip() for l in lines):
+                    blocks.append((lang,lines))
+                fence = None
+            else:
+                lines.append(line[indent:] if line[:indent].isspace() else line)
+    return blocks
+
+
+def _same(a,b):
+    return a.split()==b.split()
+
+
+def fence_code(text,blocks):
+    """Put back the fences a CLI drew its code blocks without, around the
+    lines that match a block of its reply line for line, so the view can tell
+    code from prose. Text already fenced, and anything that doesn't match
+    exactly, such as a block wrapped by a narrow terminal, stays as it is."""
+    if not blocks or not text:
+        return text
+    starts = {}
+    for lang,code in blocks:
+        starts.setdefault(' '.join(code[0].split()),[]).append((lang,code))
+    lines = text.split('\n')
+    out = []
+    fenced = False
+    i = 0
+    while i<len(lines):
+        line = lines[i]
+        if line.lstrip().startswith(('```','~~~')):
+            fenced = not fenced
+        match = None
+        if not fenced and line.strip():
+            for lang,code in sorted(starts.get(' '.join(line.split()),()),key=lambda b:-len(b[1])):
+                part = lines[i:i+len(code)]
+                if len(part)==len(code) and all(_same(a,b) for a,b in zip(part,code)):
+                    match = lang,code
+                    break
+        if match:
+            lang,code = match
+            # Keep the screen's own indentation, less the margin every line shares.
+            margin = min(len(l)-len(l.lstrip()) for l in lines[i:i+len(code)] if l.strip())
+            out.append('```'+lang)
+            out.extend(l[margin:] if l.strip() else '' for l in lines[i:i+len(code)])
+            out.append('```')
+            i += len(code)
+            continue
+        out.append(line)
+        i += 1
+    return '\n'.join(out)
+
+
+_USER_LINE = re.compile(r'^\s*[❯›]\s+(\S.*)$')
+
+
+def _plain(text):
+    return re.sub(r'[\s`*#•_>|-]+','',text or '')
+
+
+def earlier_turns(turns,shown,provider=None):
+    """The turns of a conversation's log from before the oldest part of it on
+    screen, or None if the screen can't be placed in the log for certain.
+
+    The screen is placed by the run of prompts on it, matched in order to the
+    newest place they appear in the log, and by the reply text above the first
+    of them, if any: a resumed CLI may draw only its last reply."""
+    marker = re.compile(r'^\s*>\s+(\S.*)$') if provider=='agy' else _USER_LINE
+    first = next((n for n,line in enumerate(shown) if marker.match(line)),len(shown))
+    prompts = [p for line in shown if (m:=marker.match(line)) and (p:=_plain(m[1]))]
+    users = [(i,_plain(body.split('\n')[0])) for i,(role,body) in enumerate(turns) if role=='user' and body]
+    end = len(turns)
+    if prompts:
+        # A long prompt wraps on screen: its first row starts the log's line.
+        def fits(seen,logged):
+            return bool(seen) and logged.startswith(seen[:max(8,len(seen)-2)])
+        end = next((users[j][0] for j in reversed(range(len(users)))
+                    if all(fits(seen,logged) for seen,(_,logged) in zip(prompts,users[j:j+len(prompts)]))),None)
+        if end is None:
+            return None
+    # Reply text above the first prompt belongs to an earlier turn: start there.
+    # A CLI's tool summaries aren't in its log, so try its first few lines of prose.
+    above = [_plain(l) for l in shown[:first] if len(_plain(l))>=16 and not _META.match(l.strip())][:12]
+    for line in above:
+        for i in reversed(range(end)):
+            role,body = turns[i]
+            if role=='assistant' and line[:60] in _plain(body):
+                return turns[:i]
+    return turns[:end] if prompts else None
+
+
+def render_turns(turns,provider=None):
+    """Earlier turns as the CLI would show them: a prompt marker on each of
+    your messages, the agent's replies as their Markdown."""
+    marker = {'agy':'>','codex':'›'}.get(provider,'❯')
+    out = []
+    for role,body in turns:
+        if role=='compact':
+            out.extend(['✻ Compacted conversation',''])
+            continue
+        if role=='user':
+            if body.lstrip().startswith('<task-notification>'):
+                continue        # The CLI telling itself a background task ended.
+            if body.startswith('[Request interrupted by user'):
+                out.extend(['⎿  Interrupted',''])
+                continue
+            # Your pastes, without the wrapper the CLI put around them.
+            body = re.sub(r'</?pasted_content[^>]*>\n?','',body).strip() or body
+        lines = body.split('\n')
+        if role=='user':
+            out.append(f'{marker} {lines[0]}')
+            out.extend('  '+l if l.strip() else '' for l in lines[1:])
+        else:
+            out.extend(lines)
+        out.append('')
+    return out

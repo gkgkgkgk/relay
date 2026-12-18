@@ -1,4 +1,5 @@
 """One terminal tab: its shell or agent process, state, draft and voice call."""
+from concurrent.futures import ThreadPoolExecutor
 import itertools
 import json
 import os
@@ -15,12 +16,14 @@ from gi.repository import Gtk, Gdk, GLib, Pango, Vte
 from relay import ICONS, ROOT
 from relay.agents import antigravity, approvals, parsing
 from relay.agents.activity import ATTENTION, COLORS, VOICE_KEYS, VoiceCall, foreground, infer, voice_controls
-from relay.data import archive, chats
+from relay.data import archive, chats, questions, seen
+from relay.data.tracks import near_limit, stopped_at_limit
 from relay.ui import fx
 from relay.ui.motion import CursorGlide
 from relay.ui.widgets import box, brand_mark, color, dot, label
 
 _TAB_IDS = itertools.count(1)
+_CODEX_READS = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-questions')
 
 
 def _with_note(arg):
@@ -82,6 +85,10 @@ class Session:
         column.append(t)
         self.view = Gtk.Overlay(child=column)
         self.links_choosing = None   # the link whose choices are open in the pill
+        self.limit_line = False      # the usage limit its agent stopped at; False until first seen
+        self.near_line = None        # a warning on screen that a limit is close
+        self.near_shown = None       # the limit window the handoff offer is showing for
+        self.near_ack = None         # the window the user answered it for: not again until the next
         self.link_pill = None
         self.link_glow = None
         self.glide = CursorGlide(t,enabled=lambda: not self.argv and
@@ -95,9 +102,23 @@ class Session:
         self.direct = None
         # The CLI is showing its own interactive screen in the real terminal.
         self.scrollback = parsing.Scrollback()
+        # Code blocks of the chat's recent replies, read from its CLI's log.
+        self.code_blocks = []
+        self.code_read_at = 0
+        self.code_reading = False
+        # Images the agent looked at, read from its CLI's log as it grows.
+        self.seen = []
+        self.seen_reader = None
+        self.seen_read_at = 0
+        self.seen_reading = False
+        # Earlier turns, loaded from the CLI's log as you scroll up past what it drew.
+        self.earlier_reading = False
+        self.earlier_done = False
+        self.earlier_left = None    # turns from the log not yet shown, once the screen is placed
         self.colors = {}
         self.ansi = {}
         self.bg_lines = set()
+        self.bg_colors = {}         # line -> its main background color, for diff lines
         self.live_bg = set()
         self.live_colors = {}
         self.sent_lines = set()
@@ -121,6 +142,9 @@ class Session:
         self.settle = None
         self.last_work = 0
         self.reply_pending = False
+        self.codex_events = questions.CodexEvents()
+        self.reading_events = False
+        self.question = self.dismissed_question = self.codex_turn = None
         self.resume_seen = None
         self.draft.connect('changed', self._draft_edited)
         t.set_scrollback_lines(50000)
@@ -235,6 +259,144 @@ class Session:
         line,_ = t.get_text_range_format(Vte.Format.TEXT,row,0,row,t.get_column_count()-1)
         return col,line or ''
 
+    def refresh_code(self):
+        """Read the code blocks of this chat's recent replies from its CLI's
+        log, every few seconds while the agent isn't working: the CLI draws them
+        without their fences, so the view can't otherwise tell code from prose."""
+        now = time.monotonic()
+        provider = self.brand.provider if self.brand else None
+        if (provider not in ('claude','codex') or self.code_reading or now<self.code_read_at
+                or self.state=='working' or not self.pid):
+            return
+        self.code_reading,self.code_read_at = True,now+3
+        pid,project,known = self.pid,self.directory(),self.chat.key if self.chat else None
+        def done(blocks):
+            self.code_reading = False
+            if blocks is not None and blocks!=self.code_blocks and self.pid==pid:
+                self.code_blocks = blocks
+                view = self.window.composer
+                if view and view.session is self:
+                    view.changed()
+            return False
+        def read():
+            blocks = None
+            try:
+                key = chats.live_key(pid) or known
+                if key and key[0]==provider:
+                    blocks = parsing.code_blocks([body for _,body in chats.recent_replies(project,key)[:16]])
+            except (OSError,ValueError,TypeError,KeyError):
+                pass
+            finally:
+                GLib.idle_add(done,blocks)
+        threading.Thread(target=read,daemon=True).start()
+
+    def refresh_seen(self):
+        """Read the images the agent looked at from its CLI's log, every couple
+        of seconds, while it works too: only what the log gained is read."""
+        now = time.monotonic()
+        provider = self.brand.provider if self.brand else None
+        runtime = getattr(self.window.app,'runtime',None)
+        if (provider not in ('claude','codex') or self.seen_reading or now<self.seen_read_at
+                or not self.pid or runtime is None):
+            return
+        self.seen_reading,self.seen_read_at = True,now+2
+        if self.seen_reader is None:
+            self.seen_reader = seen.Reader(Path(runtime.name)/'seen'/self.key)
+        pid,project,known,reader = self.pid,self.directory(),self.chat.key if self.chat else None,self.seen_reader
+        def done(items):
+            self.seen_reading = False
+            if items is not None and items is not self.seen and self.pid==pid:
+                self.seen = items
+                for view in (self.window.composer,getattr(self.window.wall.tile(self),'live',None)):
+                    if view and view.session is self:
+                        view.changed()
+                        view.render_relay()
+            return False
+        def read():
+            items = None
+            try:
+                key = chats.live_key(pid) or known
+                log = chats.log_for(project,key) if key and key[0]==provider else None
+                if log:
+                    items = reader.read(log)
+            except (OSError,ValueError,TypeError,KeyError):
+                pass
+            finally:
+                GLib.idle_add(done,items)
+        threading.Thread(target=read,daemon=True).start()
+
+    EARLIER_BATCH = 24
+
+    def load_earlier(self,loaded):
+        """Put the turns from before the oldest part of the chat on screen above
+        it, a batch at a time, read from the CLI's log. Reads more of a long log
+        only as far as it takes to find where the screen begins."""
+        provider = self.brand.provider if self.brand else None
+        if provider not in ('claude','codex') or self.earlier_reading or self.earlier_done or not self.pid:
+            return
+        h = self.scrollback
+        first = not h.prepended
+        if self.earlier_left is not None:
+            # Placed already: the log only grows at its end, so the rest is known.
+            self.show_earlier(self.earlier_left,first,loaded)
+            return
+        self.earlier_reading = True
+        shown = (h.history or h.previous)[:600]
+        pid,project,known = self.pid,self.directory(),self.chat.key if self.chat else None
+        def done(before,complete):
+            self.earlier_reading = False
+            if self.pid!=pid or self.scrollback is not h:
+                return False
+            if before is None:
+                # The screen couldn't be placed in the log: add nothing rather than repeat a turn.
+                self.earlier_done = complete
+                return False
+            self.show_earlier(before,first,loaded)
+            return False
+        def read():
+            before,complete = None,True
+            try:
+                key = chats.live_key(pid) or known
+                if key and key[0]==provider:
+                    limit = 4_000_000
+                    while True:
+                        turns,complete = chats.turns(project,key,limit)
+                        before = parsing.earlier_turns(turns,shown,provider)
+                        if before is not None or complete:
+                            break
+                        limit *= 4
+                    if before is not None and not complete:
+                        # Placed within the end of a long log: everything before it, from all of it.
+                        after = len(turns)-len(before)
+                        turns,complete = chats.turns(project,key,None)
+                        before = turns[:len(turns)-after]
+            except (OSError,ValueError,TypeError,KeyError,MemoryError):
+                before = None
+            finally:
+                GLib.idle_add(done,before,complete)
+        threading.Thread(target=read,daemon=True).start()
+
+    def show_earlier(self,before,first,loaded):
+        """The newest batch of the earlier turns, above everything else."""
+        h = self.scrollback
+        batch,self.earlier_left = before[-self.EARLIER_BATCH:],before[:-self.EARLIER_BATCH]
+        lines = parsing.render_turns(batch,self.brand.provider)
+        # A long message of yours stays one block across its blank lines.
+        for role,body in batch:
+            if role=='user':
+                self.sent_lines.update(l.strip() for l in body.split('\n') if l.strip())
+        while len(self.sent_lines)>2000:
+            self.sent_lines.pop()
+        if first and lines:
+            lines += [f'── Earlier in this chat, from {self.brand.name}\'s log ──','']
+        if not self.earlier_left:
+            self.earlier_done = True
+            if lines or h.prepended:
+                lines[:0] = ['── Start of this chat ──','']
+        if lines:
+            h.prepend(lines)
+        loaded(len(lines))
+
     def capture_transcript(self,text):
         t = self.term
         adj = t.get_vadjustment()
@@ -254,6 +416,34 @@ class Session:
                 rows = parsing.transcript_lines(raw.splitlines())
                 displaced = parsing.mask_images('\n'.join(rows),self.image_refs).split('\n') if rows else []
         h.capture(text,cols,displaced)
+
+    def check_codex_events(self):
+        # Codex delivers asynchronous questions without opening a terminal
+        # menu. Read only this tab's writer-locked thread, off the GTK loop.
+        if self.reading_events:
+            return
+        self.reading_events = True
+        pid,project = self.pid,self.directory()
+        reader = self.codex_events
+        def done(value,turn):
+            self.reading_events = False
+            if self.pid!=pid or reader is not self.codex_events or self not in self.window.sessions:
+                return False
+            self.codex_turn = turn
+            if self.question!=value:
+                self.question = value
+                active = self.window.composer
+                if active and active.session is self:
+                    active.changed()
+            return False
+        def read():
+            try:
+                value = reader.read(pid,project)
+                turn = reader.turn
+            except (OSError,ValueError,archive.sqlite3.Error):
+                value = turn = None
+            GLib.idle_add(done,value,turn)
+        _CODEX_READS.submit(read)
 
     def check_reply(self):
         # Inline sessions have real scrollback. Some full-screen CLIs instead
@@ -326,7 +516,9 @@ class Session:
             html = self.term.get_text_format(Vte.Format.HTML) or ''
         except (GLib.Error,TypeError):
             return
-        fgs, bgs = parsing.line_styles(html,self.ansi)
+        fgs, bgs = parsing.line_styles(html,self.ansi,self.bg_colors)
+        while len(self.bg_colors)>3000:
+            self.bg_colors.pop(next(iter(self.bg_colors)))
         while len(self.ansi)>3000:
             self.ansi.pop(next(iter(self.ansi)))
         self.colors.update(fgs)
@@ -455,6 +647,7 @@ class Session:
         runtime = getattr(getattr(getattr(self,'window',None),'app',None),'runtime',None)
         if runtime is not None:
             shutil.rmtree(Path(runtime.name)/'shown'/self.key,ignore_errors=True)
+            shutil.rmtree(Path(runtime.name)/'seen'/self.key,ignore_errors=True)
         if self.settle is not None:
             GLib.source_remove(self.settle)
             self.settle = None
@@ -493,6 +686,16 @@ class Session:
                 at_bottom = adj.get_value()+adj.get_page_size()>=adj.get_upper()-.5
                 screen = (t.get_text_format(Vte.Format.TEXT) or '') if at_bottom else ''
                 state = 'approval' if agent=='Antigravity' and antigravity.needs_terminal(screen) else infer(screen)
+                if at_bottom and self.brand:
+                    # Stopped at a usage limit, its work is loose for other chats.
+                    line = None if state=='working' else stopped_at_limit(screen)
+                    if line!=self.limit_line:
+                        self.limit_line = line
+                        GLib.idle_add(lambda: self.window.limit_changed(self,line) or False)
+                    near = None if line else near_limit(screen)
+                    if near!=self.near_line:
+                        self.near_line = near
+                        GLib.idle_add(lambda: self.window.limits_changed() or False)
         if not agent or self.name!=old[0]:
             self.voice_call = VoiceCall()
         if agent and self.brand and self.brand.provider in VOICE_KEYS:
@@ -516,6 +719,9 @@ class Session:
         except OSError:
             pass
         if self.name!=old[0]:
+            if old[0]=='Codex':
+                self.codex_events = questions.CodexEvents()
+                self.question = self.dismissed_question = self.codex_turn = None
             self.thread = None
             self.quota_reading = None
             self.colors.clear()
@@ -536,13 +742,14 @@ class Session:
                     GLib.idle_add(self.window.resume_picker,self,*picker)
             else:
                 self.resume_seen = None
-        # Claude redraws the spinner between tool calls. Hold only inferred
+        # Claude and Codex redraw the spinner between tool calls. Hold inferred
         # activity through brief gaps. Explicit events and menus win at once.
         now = GLib.get_monotonic_time()
-        if agent=='Claude Code' and not self.explicit:
+        if agent in ('Claude Code','Codex') and not self.explicit:
             if state=='working':
                 self.last_work = now
-            elif (state=='unknown' and old==(self.name,'working') and now-self.last_work<1800000
+            elif (state=='unknown' and ((agent=='Codex' and self.codex_turn) or
+                  (old==(self.name,'working') and now-self.last_work<1800000))
                   and not approvals.parse(screen) and not parsing.finished_turn(screen)):
                 state = 'working'
         else:

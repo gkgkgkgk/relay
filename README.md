@@ -16,8 +16,8 @@ Relay is a Linux terminal for working with AI coding agents across many projects
 - **Local dictation.** whisper.cpp runs on your machine, and the text lands in your draft, never sent until you send it.
 - **Interactive CLI screens.** Slash menus, choices and forms become controls. A CLI's own pages, such as `/config`, `/effort` or Codex's `/status`, open as cards in the chat with the CLI's colours and key hints, and close back to your draft.
 - **Relay connection.** Agents started in a Relay terminal can ask Relay which tab and project they're in and what the other agents there are doing. A chip in each tab lists every question and Relay's answer. With your permission, agents can also read and type into the same terminals you use, so a server they start is one you can see and stop. And an agent can show you a chart, a diff or a screenshot beside the chat, without interrupting you.
-- **Chats and handoffs.** Browse every local Claude Code, Codex and Antigravity chat for a project. Resume one, or hand its context to a different agent.
-- **Usage at a glance.** Quota and token use across harnesses, side by side.
+- **Chats and handoffs.** Browse every local Claude Code, Codex and Antigravity chat for a project. Resume one, or catch another agent up on its work: agents keep a small handoff ledger as they go, so any chat, in any harness, can pick the work up.
+- **Usage and project insights.** Quota and token use across harnesses side by side, this project's totals with an API-price estimate, and a Project page of the work done here: activity by day, per-harness totals, handoffs, decisions and commits.
 - **Plain terminals too.** Shells and other programs run in a normal VTE terminal, with Ctrl Enter to run commands an agent suggested.
 
 The [guide](docs/guide.md) covers every key, panel and behaviour in detail.
@@ -39,7 +39,7 @@ Relay keeps each CLI exactly as it is and adds what's missing around it:
 Relay uses GTK 4, VTE and Python on Linux. Use Nix with flakes enabled for the bundled runtime, or [use your distribution's packages](docs/guide.md#linux-without-nix).
 
 ```sh
-./relay --check-runtime                     # check dependencies without starting a session
+./relay --check-runtime                      # check dependencies without starting a session
 ./relay ~/Code/project-a ~/Code/project-b    # run from a checkout
 nix build --impure -f package.nix            # or build result/bin/relay and a desktop entry
 ```

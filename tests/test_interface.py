@@ -55,6 +55,22 @@ class AgentPresentation(unittest.TestCase):
             self.assertEqual(info.elapsed, exp_time)
             self.assertEqual(info.tokens, exp_tok)
 
+    def test_codex_background_terminal_wait_is_live_but_history_is_not(self):
+        from relay.agents.activity import infer, parse_thinking_line
+        from relay.agents.parsing import parse_screen
+        wait = '• Waiting for background terminal (14s)'
+        self.assertEqual(infer(wait),'working')
+        self.assertEqual(parse_thinking_line(wait).elapsed,'14s')
+        details = '\n  └ tests\n    line 2\n    line 3\n    line 4\n  1 background terminal running\n› \n  gpt-5'
+        for row in (wait,wait+' · running tests','• Waiting for background terminal (14s • esc to interrupt)'):
+            self.assertEqual(infer(row+details),'working')
+        for row in ('• Waited for background terminal (14s)','• Waiting for background terminal results (14s)',
+                    '1 background terminal running','• Waited for background terminal: pytest'):
+            self.assertEqual(infer(row+'\n› '),'unknown')
+            self.assertIn(row.removeprefix('• '),parse_screen(row+'\n› ')[0])
+        self.assertEqual(infer(wait+'\n─ Worked for 15s ─\nDone\n› '),'unknown')
+        self.assertEqual(infer(wait+'\nProceed?\n› 1. Yes\n  2. No'),'approval')
+
     def test_claude_spinner_frames_and_embedded_stop_hint(self):
         from relay.agents.activity import infer
         from relay.agents.parsing import parse_screen
@@ -76,6 +92,14 @@ class AgentPresentation(unittest.TestCase):
         text = '* Unit tests (12s)\n* More details…'
         self.assertEqual(parse_screen(text),(text,'',None))
         self.assertEqual(infer(text),'unknown')
+
+    def test_codex_approval_padding_does_not_become_chat_history(self):
+        from relay.agents.parsing import reflow_prose
+        before = '✔ You approved codex to run echo test this time'
+        padding = '\n  '*18+'\n'
+        self.assertEqual(reflow_prose(before+padding+'Result',80,'codex'),before+'\n\nResult')
+        code = '```text\nexample'+padding+'another line\n```'
+        self.assertEqual(reflow_prose(code,80,'codex'),code)
 
     def test_reflow_prose_preserves_structure_and_colors(self):
         from relay.agents.parsing import reflow_prose, line_key
@@ -132,6 +156,60 @@ class AgentPresentation(unittest.TestCase):
         self.assertIn('multiline prompt line 2', bgs)
 
 class ReadingTests(unittest.TestCase):
+    def test_code_blocks_get_their_fences_back(self):
+        from relay.agents.parsing import code_blocks, fence_code
+        reply = ('Here:\n\n```python\ndef ago(s):\n    if s < 60:\n        return "now"\n```\n\n'
+                 'and\n\n```diff\n if catch:\n-    elif x:\n+    else:\n```\nsingle `inline` code')
+        blocks = code_blocks([reply])
+        self.assertEqual([lang for lang,_ in blocks],['python','diff'])
+        # The CLI draws them without fences, with its own margin.
+        screen = ('Here:\n\n  def ago(s):\n      if s < 60:\n          return "now"\n\n  and\n\n'
+                  '   if catch:\n  -    elif x:\n  +    else:\n  single inline code')
+        fenced = fence_code(screen,blocks).split('\n')
+        self.assertEqual(fenced[2:7],['```python','def ago(s):','    if s < 60:','        return "now"','```'])
+        self.assertEqual(fenced[10:15],['```diff',' if catch:','-    elif x:','+    else:','```'])
+        self.assertEqual(fenced[-1],'  single inline code')
+        # Prose that only starts the same, a block cut short, or one already fenced stays as it is.
+        self.assertEqual(fence_code('  def ago(s):\n  is a helper',blocks),'  def ago(s):\n  is a helper')
+        self.assertEqual(fence_code('```\ndef ago(s):\n    if s < 60:\n        return "now"\n```',blocks).count('```'),2)
+        self.assertEqual(fence_code(screen,[]),screen)
+
+    def test_earlier_turns_come_from_the_log_without_repeats(self):
+        from relay.agents.parsing import Scrollback, earlier_turns, render_turns
+        turns = [('user','first ask'),('assistant','answer one is long enough'),('compact',''),
+                 ('user','second ask that is quite long and wraps on screen'),('assistant','Here is the fix'),
+                 ('user','thanks'),('assistant','Done, all tests pass now.')]
+        # Placed by the prompts on screen, a wrapped one too.
+        shown = ['❯ second ask that is quite long and','  wraps on screen','Here is the fix','❯ thanks']
+        self.assertEqual(earlier_turns(turns,shown),turns[:3])
+        # A resumed CLI drawing only its last reply, under a tool summary that isn't in the log.
+        self.assertEqual(earlier_turns(turns,['Called relay, ran 1 shell command','Done, all tests pass now.']),
+                         turns[:6])
+        # Reply text above the first prompt is part of an earlier turn.
+        self.assertEqual(earlier_turns(turns,['answer one is long enough','❯ second ask that is quite long']),
+                         turns[:1])
+        # A screen that can't be placed adds nothing, rather than a repeat.
+        self.assertIsNone(earlier_turns(turns,['❯ something never said']))
+        lines = render_turns([('user','<pasted_content id="a">\nfix\n\nthese\n</pasted_content id="a">'),
+                              ('user','<task-notification>done</task-notification>'),
+                              ('user','[Request interrupted by user]'),('compact',''),('assistant','ok')])
+        self.assertEqual(lines,['❯ fix','','  these','','⎿  Interrupted','','✻ Compacted conversation','','ok',''])
+        h = Scrollback()
+        h.history = ['now']
+        h.prepend(['before'])
+        self.assertEqual((h.history,h.prepended),(['before','now'],1))
+
+    def test_lines_painted_as_diff_keep_their_shade(self):
+        from relay.agents.parsing import diff_shade, line_styles
+        html = ('<pre><span style="background-color:#3d0100">  2 -  old line</span>\n'
+                '<span style="background-color:#022800">  2 +  new line</span>\n'
+                '<span style="background-color:#2a2d34">a prompt</span></pre>')
+        backgrounds = {}
+        line_styles(html,None,backgrounds)
+        self.assertEqual([diff_shade(backgrounds[k]) for k in ('2 -  old line','2 +  new line','a prompt')],
+                         ['removed','added',None])
+        self.assertIsNone(diff_shade(None))
+
     def test_intentional_breaks_and_list_boundaries(self):
         from relay.agents.parsing import reflow_prose
         for text in ('We should keep this clause exactly as written\nand leave its newline in place.',

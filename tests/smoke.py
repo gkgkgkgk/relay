@@ -165,18 +165,8 @@ def steps():
     assert app.library.accent(w.path)==w.accent
     from relay.app import Gdk
     ctrl = Gdk.ModifierType.CONTROL_MASK
-    other.key(None,Gdk.KEY_Alt_L,0,0)
-    yield 180
-    assert not other.identity.get_visible() and not w.identity.get_visible()
+    # Alt keys reach the agent's editor untouched.
     assert not other.key(None,Gdk.KEY_Left,0,Gdk.ModifierType.ALT_MASK)
-    assert not w.identity.get_visible()
-    other.key(None,Gdk.KEY_Tab,0,Gdk.ModifierType.ALT_MASK)
-    yield 100
-    assert other.identity.get_visible() and w.identity.get_visible()
-    if os.environ.get('SHOT'):
-        subprocess.run([os.environ['SHOT'],'-window','root','/tmp/relay-alt.png'],check=True)
-    other.released(None,Gdk.KEY_Alt_L)
-    assert not w.identity.get_visible()
     other.switch()
     other.key(None,Gdk.KEY_Return,0,0)
     original = w.active
@@ -240,13 +230,21 @@ def steps():
         if fn == w.find:
             d.get_child().get_first_child().set_text('test')
         if fn == w.usage:
-            summary = list(d.get_child())[1]
-            for _ in range(80):
-                if len(list(summary))==3:
+            stack = d.get_child().get_last_child()
+            assert [p.get_name() for p in stack.get_pages()]==['usage','project']
+            assert stack.get_visible_child_name()=='usage'
+            page = stack.get_child_by_name('usage')
+            summary = list(page)[2]
+            totals = list(list(page)[0])[1]
+            for _ in range(120):
+                if len(list(summary))==3 and not isinstance(totals.get_first_child(),Gtk.Label):
                     break
                 yield 25
             assert len(list(summary))==3 and summary.get_homogeneous()
             assert summary.get_orientation()==Gtk.Orientation.HORIZONTAL
+            # This project's totals sit above the limits, and the Project page fills in.
+            assert totals.get_first_child() is not None and not isinstance(totals.get_first_child(),Gtk.Label)
+            assert not isinstance(stack.get_child_by_name('project').get_child().get_child(),Gtk.Label)
         d.close()
     if w.composer:
         buf = w.composer.editor.get_buffer()
@@ -276,7 +274,7 @@ def steps():
     assert w.panel_shortcut(Gdk.KEY_a,ctrl|Gdk.ModifierType.SHIFT_MASK)
     assert not old.get_visible() and w.switch_results is not None
     assert w.key(None,Gdk.KEY_u,0,ctrl|Gdk.ModifierType.SHIFT_MASK)
-    assert w.switch_results is None and w.panel_window.get_title()=='Harness usage'
+    assert w.switch_results is None and w.panel_window.get_title()=='Usage'
     w.show_reader('Example',Gtk.Label(label='A preview'))
     assert w.panel_window is None and w.reader
     w.find()
@@ -468,6 +466,124 @@ sleep 10
                 assert u2 and u2[0].has_tag(view.buf.get_tag_table().lookup('user'))
                 meta = view.buf.get_start_iter().forward_search('Worked for',Gtk.TextSearchFlags.TEXT_ONLY,None)
                 assert meta and meta[0].has_tag(view.buf.get_tag_table().lookup('meta'))
+            # Every line wraps, as in a terminal: a wide table row or box edge
+            # never makes the transcript wider than its pane, or scroll it sideways.
+            wide = 'Intro\n│ '+'a wide table cell '*30+'│\n╭'+'─'*400+'╮\nAnswer\n› \n'
+            with patch.object(w,'visible_text',return_value=wide):
+                view.refresh()
+                yield 200
+                view.to_bottom()
+                yield 150
+                h = view.scroll.get_hadjustment()
+                h.set_value(200)
+                assert h.get_value()==0 and h.get_upper()<=h.get_page_size()+1,(h.get_value(),h.get_upper(),h.get_page_size())
+            view.refresh()
+            if provider=='codex':
+                with patch.object(src.term,'get_text_format',return_value='• Waiting for background terminal (18s)\n› ') as grid:
+                    src.update()
+                    view.refresh()
+                    assert src.state=='working' and view.agent_activity()[0]=='Waiting for background terminal'
+                    grid.return_value = 'Running tests\n› '
+                    src.last_work = 0
+                    src.codex_turn = 'turn-7'
+                    src.update()
+                    assert src.state=='working' and view.agent_activity()
+                    grid.return_value = 'Proceed?\n› 1. Yes\n  2. No'
+                    src.update()
+                    assert src.state=='approval' and not view.agent_activity()
+                    src.codex_turn = None
+                    grid.return_value = '─ Worked for 19s ─\nDone\n› '
+                    src.update()
+                    assert src.state!='working' and not view.agent_activity()
+                src.update()
+                view.refresh()
+            # Some questions arrive as messages with only the regular
+            # composer on screen. Answering must leave the draft untouched.
+            from relay.data import questions as reply_questions
+            mark = {'codex':'›','claude':'❯','agy':'>'}[provider]
+            prompt_line = mark+' '
+            text = 'Which check?\n1. Unit tests\n2. Smoke test\n'+prompt_line
+            if provider=='codex':
+                text = 'Previous reply\n'+prompt_line
+                src.question = reply_questions.Request('test-thread','request-7',
+                                                       (('Which check?',('Unit tests','Smoke test')),))
+            with patch.object(src.term,'get_text_format',return_value=text), \
+                    patch.object(src,'cursor_line',return_value=(2,prompt_line)), \
+                    patch.object(w,'_submit_payload') as deliver:
+                src.draft.set_text('unfinished draft')
+                view.refresh()
+                assert view.reply_card.get_visible() and view.bottom.get_visible(),provider
+                assert view.reply_card.get_next_sibling() is view.bottom,provider
+                form = view.reply_card.get_child().get_child()
+                options = [b for b in form if isinstance(b,Gtk.ToggleButton)]
+                assert len(options)==2 and not form.get_last_child().get_sensitive()
+                options[1].emit('clicked')
+                assert form.get_last_child().get_sensitive()
+                form.get_last_child().emit('clicked')
+                deliver.assert_called_once()
+                assert deliver.call_args.args[2]=='My answer: Smoke test'
+                assert src.draft.get_text(*src.draft.get_bounds(),True)=='unfinished draft'
+                src.draft.set_text('')
+                src.question = None
+            view.refresh()
+            # Exercise each harness through the live chat, with no real answer sent.
+            questions = {
+                'codex': '  Question 1/1 (1 unanswered)\n  What next?\n\n  › 1. Test\n    2. Build\n\n'
+                         '  tab to add notes | enter to submit answer | esc to interrupt',
+                'claude': 'What next?\n❯ 1. Test\n  2. Build\nEnter to select',
+                'agy': 'What next?\n > Test\n   Build\n↑/↓ navigate · enter select',
+            }
+            with patch.object(src.term,'get_text_format',return_value='Previous reply\n'+questions[provider]) as grid, \
+                    patch.object(src.term,'feed_child') as feed:
+                view.refresh()
+                assert view.choice.get_visible() and view.current_menu and src.direct=='choice',provider
+                assert 'What next?' not in view.last and 'Previous reply' in view.last
+                card = view.choice.get_first_child()
+                choices = next(child for child in card if isinstance(child,Gtk.Box) and
+                               isinstance(child.get_first_child(),Gtk.Button))
+                assert len(list(choices))==2
+                choices.get_first_child().emit('clicked')
+                feed.assert_called_once_with(b'\r')
+                if provider=='codex':
+                    feed.reset_mock()
+                    card.get_last_child().get_first_child().emit('clicked')
+                    feed.assert_called_once_with(b'\t')
+                    grid.return_value = grid.return_value.replace('tab to add notes','› Office 12\n  tab or esc to clear notes')
+                    view.refresh()
+                    assert view.current_menu.answer=='Office 12' and 'Office 12' not in view.last
+                    feed.reset_mock()
+                    view.choice.get_first_child().get_last_child().get_last_child().emit('clicked')
+                    feed.assert_called_once_with(b'\r')
+                    grid.return_value = ('Previous reply\n  Would you like to run the following command?\n'
+                                         '  Reason: May I run tests?\n  $ cargo test\n› 1. Yes, proceed (y)\n'
+                                         '  2. Yes, and don’t ask again for commands that start with `cargo test'
+                                         +'\n     --package example'*24+'` (a)\n  3. No, cancel (esc)\n'
+                                         '  Press enter to confirm or esc to cancel')
+                    view.refresh()
+                    assert view.choice.get_visible() and view.current_menu.kind=='approval'
+                    assert 'Reason:' not in view.last and 'Would you like' not in view.last
+                    # A short tile must be able to shrink below the card's
+                    # natural height, without moving the controls off-screen.
+                    minimum = view.pane.measure(Gtk.Orientation.VERTICAL,420).minimum
+                    assert minimum<260, ('approval minimum',minimum)
+                    yield 90
+                    ok,bounds = view.choice_scroll.compute_bounds(view)
+                    assert ok and bounds.get_y()>=0 and bounds.get_y()+bounds.get_height()<=view.get_height()+1
+                    complete = grid.return_value
+                    grid.return_value = complete.split('  2. Yes')[0]
+                    view.refresh()
+                    assert view.choice.get_visible() and 'Would you like' not in view.last
+                    feed.reset_mock()
+                    view.choice.get_first_child().answer_target.emit('clicked')
+                    feed.assert_not_called()
+                    grid.return_value = complete.replace('› 1.', '  1.').replace('  3. No','› 3. No')
+                    view.refresh()
+                    yield 100
+                    target = view.choice.get_first_child().answer_target
+                    ok,row = target.compute_bounds(view.choice_scroll)
+                    assert ok and row.get_y()>=-1 and row.get_y()+row.get_height()<=view.choice_scroll.get_height()+1, (
+                        row.get_y(),row.get_height(),view.choice_scroll.get_height())
+            view.show_panel(None,src.screen(),src.cursor_line())
             view.refresh()
             if provider=='claude':
                 # Settings can switch directly to a numbered picker, without
@@ -993,7 +1109,10 @@ sleep 10
             row.get_child().get_last_child().emit('clicked')
             yield 550
             args = agent_args(Path(tmp)/'args')
-            assert args[:2]==['--resume',items[1].id] and 'Relay handoff' in args[-1]
+            # No handoff kept: it reads the last messages, from a snapshot it's allowed to open.
+            assert args[:2]==['--resume',items[1].id] and 'excerpts from an earlier chat at' in args[-1]
+            snapshot = Path(args[-1].split(' at ',1)[1].split(', for this project')[0])
+            assert f'--add-dir={snapshot.parent}' in args and list(snapshot.parent.iterdir())==[snapshot]
             assert w.active.chat==items[1]
             w.remove(w.active)
             from relay.data.archive import FORTNIGHT
@@ -1014,7 +1133,10 @@ sleep 10
             row.get_child().get_last_child().get_prev_sibling().emit('clicked')
             yield 450
             args = agent_args(Path(tmp)/'args')
-            assert args[0]=='--append-system-prompt' and str(row.chat.path) in args[-1]
+            # A copy alone in its own folder, so the agent sees no other snapshot.
+            copy = Path(args[-1].split(' at ',1)[1].split(', for this project')[0])
+            assert args[0]=='--append-system-prompt' and copy!=row.chat.path
+            assert copy.read_text()==row.chat.path.read_text() and f'--add-dir={copy.parent}' in args
             assert w.active.chat is None
             w.remove(w.active)
     w.close_tab()

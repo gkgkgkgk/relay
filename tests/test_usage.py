@@ -168,6 +168,42 @@ class UsageAndResumeTest(unittest.TestCase):
                 new = usage.agy_quota('▄ 30%(1h)',at+30)
                 self.assertEqual(usage.read_agy(home,at+60,[new]).meters[0].percent,70.)
 
+    def test_antigravity_quota_from_its_own_report(self):
+        report = {'command':{'data':{'groups':[
+            {'name':'Gemini Models','buckets':[
+                {'window':'weekly','remaining_fraction':0.25,'reset_time':'2030-01-08T00:00:00Z'},
+                {'window':'5h','remaining_fraction':0.9,'reset_time':'2030-01-01T05:00:00Z'}]},
+            {'name':'Claude and GPT models','buckets':[{'window':'5h','remaining_fraction':1},
+                                                       {'window':'weekly','remaining_fraction':'bad'}]}]}}}
+        self.assertEqual(usage.agy_account(lambda: json.dumps(report)),
+                         [('Gemini · 5-hour session',.9,usage._parse_iso('2030-01-01T05:00:00Z')),
+                          ('Gemini · 7-day weekly',.25,usage._parse_iso('2030-01-08T00:00:00Z')),
+                          ('Claude and GPT · 5-hour session',1.,None)])
+        for broken in ('', 'not json', '{"command":{}}', '{"command":{"data":{"groups":[]}}}'):
+            self.assertIsNone(usage.agy_account(lambda b=broken: b))
+        now = usage._parse_iso('2030-01-01T00:00:00Z')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'XDG_STATE_HOME':tmp}):
+            home = Path(tmp)
+            agy = usage.read_agy(home,now,(),lambda: usage.agy_account(lambda: json.dumps(report)))
+            self.assertEqual([round(m.percent) for m in agy.meters],[10,75,0])
+            self.assertTrue(agy.note.startswith('Quota from Antigravity'))
+            # Offline later: the last report stands, with its age.
+            later = usage.read_agy(home,now+6*3600,(),lambda: None)
+            self.assertEqual([round(m.percent) for m in later.meters],[10,75,0])
+            self.assertTrue(later.meters[0].stale)
+            self.assertIn('6h ago',later.note)
+
+    def test_the_handoff_offer_picks_the_fullest_current_limit(self):
+        M = usage.Meter
+        meters = [M('5-hour session',96.,'',reset_at=10),M('7-day weekly',97.5,'',reset_at=20),
+                  M('Old window',99.,'',stale=True)]
+        self.assertEqual(usage.nearest(meters).label,'7-day weekly')
+        self.assertIsNone(usage.nearest([M('5-hour session',94.9)]))
+        agy = [M('Gemini · 5-hour session',98.),M('Claude and GPT · 5-hour session',10.)]
+        self.assertEqual(usage.nearest(agy,'Gemini 4 Neon (Medium)').label,'Gemini · 5-hour session')
+        self.assertIsNone(usage.nearest(agy,'Claude Opus 5.5'))
+        self.assertEqual(usage.nearest(agy).percent,98.)
+
     def test_resume_picker_args_all_harnesses(self):
         self.assertTrue(chats.picker_args('claude', ['--resume']))
         self.assertTrue(chats.picker_args('claude', ['-r']))

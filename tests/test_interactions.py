@@ -306,6 +306,56 @@ class InteractionTests(unittest.TestCase):
         self.assertEqual(self.navigate([before,before,before,after]),[approvals.DOWN,approvals.ENTER])
         self.assertEqual(self.navigate([before,after.replace('test','install')]),[approvals.DOWN])
 
+    def test_codex_long_approval_scrolls_first_row_out_of_view(self):
+        # Captured layout from Codex 0.175 in a 26-row VTE.
+        header = ('  Would you like to run the following command?\n\n  Environment: local\n'
+                  '  Reason: May I test this JSON message?\n\n'
+                  '  $ echo \'{"jsonrpc": "2.0", "id": 1, "method": "tools/call",\n'
+                  '  "params": {"name": "write_handoff"}}\' | cat\n\n')
+        prefix = "2. Yes, and don't ask again for commands that start with `echo \'{\"jsonrpc\": \"2.0\",\n"
+        more = '     "id": 1, "method": "tools/call",\n'
+        footer = '  Press enter to confirm or esc to cancel'
+        before = header+'› 1. Yes, proceed (y)\n  '+prefix+more+footer
+        after = header+'› '+prefix+more+'     "params": {"name": "write_handoff"}}\n'+footer
+        self.assertEqual(self.navigate([before,after]),[approvals.DOWN,approvals.ENTER])
+        self.assertEqual(self.navigate([before],1),[approvals.ENTER])
+        self.assertEqual(self.navigate([before,'',after]),[approvals.DOWN,approvals.ENTER])
+        second = before.replace('› 1.', '  1.').replace('  2. Yes','› 2. Yes')
+        self.assertEqual(self.navigate([second,'',before],1),[approvals.UP,approvals.ENTER])
+        self.assertEqual(approvals.parse(before).kind,'approval')
+        self.assertEqual(approvals.parse(after).selected.number,2)
+        for changed in (after.replace('| cat','| other'),after.replace('local','remote'),
+                        after.replace('write_handoff','other'),after.replace('› 2.','› 3.'),
+                        after.replace('again','ever'),after.replace(footer,''),
+                        after.replace('     "params"','     "unexpected"')):
+            self.assertEqual(self.navigate([before,changed]),[approvals.DOWN])
+
+    def test_click_second_answer_waits_for_each_harness(self):
+        for provider,first,second in [
+            ('codex','  Question 1/2 (2 unanswered)\n  What next?\n  › 1. Test\n    2. Build\n'
+             '  tab to add notes | enter to submit answer | ←/→ to navigate questions',
+             '  Question 1/2 (2 unanswered)\n  What next?\n    1. Test\n  › 2. Build\n'
+             '  tab to add notes | enter to submit answer | ←/→ to navigate questions'),
+            ('claude','What next?\n❯ 1. Test\n  2. Build','What next?\n  1. Test\n❯ 2. Build'),
+            ('agy','What next?\n > Test\n   Build\n↑/↓ navigate · enter select',
+             'What next?\n   Test\n > Build\n↑/↓ navigate · enter select')]:
+            with self.subTest(provider=provider):
+                self.assertEqual(self.navigate([first,first,second]),[approvals.DOWN,approvals.ENTER])
+                self.assertEqual(self.navigate([first,second.replace('Build','Publish')]),[approvals.DOWN])
+
+    def test_submit_only_the_visible_answer(self):
+        frame = 'Question 1/1 (1 unanswered)\nWhere?\n\n  › Home 42\n\nenter to submit answer | esc to interrupt'
+        menu = approvals.parse(frame)
+        session = NS(navigating=False,agent_active=lambda:True,term=Mock(),screen=lambda:frame)
+        window = NS(notice=Mock())
+        Project.question_key(window,session,menu,approvals.ENTER)
+        session.term.feed_child.assert_called_once_with(approvals.ENTER)
+        session.term.feed_child.reset_mock()
+        for changed in (frame.replace('Where','When'),frame.replace('42','24'),'› '):
+            session.screen = lambda:changed
+            Project.question_key(window,session,menu,approvals.ENTER)
+        session.term.feed_child.assert_not_called()
+
     def test_stale_approval_above_prompt_is_inert(self):
         self.assertIsNone(approvals.parse('Proceed?\n› 1. Yes\n  2. No\n› '))
         from relay.agents.activity import infer

@@ -15,8 +15,10 @@ let
     icon = "dev.relay.Terminal";
     categories = [ "System" "TerminalEmulator" "Development" ];
     terminal = false;
+    # Under X11 the window's class names its desktop entry, and so its icon.
+    startupWMClass = "dev.relay.Terminal";
   };
-in pkgs.runCommand "relay-0.24.3" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+in pkgs.runCommand "relay-0.26.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
   mkdir -p $out/{bin,lib/python} $out/share
   cp -r ${source} $out/lib/python/relay
   cp -r ${desktop}/share/applications $out/share/

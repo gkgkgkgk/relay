@@ -167,6 +167,17 @@ class Shims(unittest.TestCase):
         self.assertEqual(self.args('claude','mcp','list'),['mcp','list'])
         self.assertEqual(self.args('claude','x',env={**self.env,'RELAY_MCP_CONFIG':''}),['x'])
 
+    def test_a_relay_inside_another_relay_finds_the_real_cli(self):
+        # Another Relay's shims, of any version, come later on PATH: theirs and
+        # these must not call each other forever.
+        import shutil
+        other = Path(self.tmp.name)/'other-relay'
+        shutil.copytree(SHIMS,other)
+        env = {**self.env,'PATH':f'{SHIMS}:{other}:{self.tmp.name}:{os.environ["PATH"]}'}
+        config = self.env['RELAY_MCP_CONFIG']
+        self.assertEqual(self.args('claude','--resume',env=env),['--resume','--mcp-config',config])
+        self.assertIn('resume',self.args('codex','resume',env=env))
+
     def test_codex_gets_overrides_first(self):
         got = self.args('codex','resume','--last')
         self.assertEqual(got[-2:],['resume','--last'])

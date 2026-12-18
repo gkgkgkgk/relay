@@ -277,7 +277,8 @@ class ThinkingInfo:
 def parse_thinking_line(line):
     """If `line` is a live CLI spinner/thinking status row, return ThinkingInfo."""
     line = line.strip()
-    m = _THINKING_LINE.match(line)
+    # Codex can append a tool or hook status after the timer.
+    m = _THINKING_LINE.match(re.split(r'(?<=\)) · ',line,maxsplit=1)[0])
     if not m:
         return None
     meta = m.group('meta1') or m.group('meta2') or ''
@@ -292,6 +293,7 @@ def parse_thinking_line(line):
     # stronger indication of live activity before hiding a line of output.
     if (line[0] in '*•·●○' and not m.group('verb') and not tok
             and not re.search(r'\b(?:esc(?:ape)?|interrupt|cancel)\b',meta,re.I)
+            and verb.lower()!='waiting for background terminal'
             and not re.match(r'^(?:working|thinking|reasoning|planning|processing|generating)\b',verb,re.I)):
         return None
     return ThinkingInfo(verb=verb,elapsed=elapsed,tokens=tokens)
@@ -318,8 +320,15 @@ def infer(screen):
         hint = _STOP_HINT.match(lines[i])
         if (hint and (hint[1]!='cancel' or i>=start)) or interrupt_footer(lines[i]):
             return 'working'
-    raw_tail = [re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$', '', l.strip()).strip()
-                for l in screen.splitlines() if l.strip()][-6:]
-    if any(parse_thinking_line(s) for s in raw_tail):
-        return 'working'
+    # A Codex wait can sit above several wrapped lines of command details.
+    # Never reach back through a completed turn to find a spinner.
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-14:]
+    for distance,line in enumerate(reversed(tail)):
+        line = re.sub(r'^[│┃║|]\s*|\s*[│┃║|]$', '', line).strip()
+        if re.match(r'^[─━ ·]*Worked for\b',line,re.I):
+            break
+        if distance>=6 and 'waiting for background terminal' not in line.lower():
+            continue
+        if parse_thinking_line(line):
+            return 'working'
     return 'unknown'

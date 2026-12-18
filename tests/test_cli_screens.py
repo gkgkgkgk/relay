@@ -293,3 +293,37 @@ class SendConfirmation(unittest.TestCase):
         Project.input_done(w,session)
         self.assertEqual((text[0],session.inserted),('',''))
         w._record_sent.assert_called_once_with(session,'hello agent')
+
+
+class ClaudePages(unittest.TestCase):
+    """Claude's pages and pickers replace its input: a highlighted "❯ item"
+    in them, or a command echoed above them, is never the CLI's prompt."""
+    RULE = '▔'*100
+    CLAUDE = parsing.BRANDS['claude']
+
+    def test_a_highlighted_row_above_menu_keys_is_not_the_prompt(self):
+        hooks = '\n'.join([self.RULE, "  Hooks", "", "    SessionStart  when a new session is started",
+                           "  ❯ [User] bash '/home/u/.claude/hooks/state.sh'   ^(startup|resume)$", "",
+                           "    All events", "", "  ↑/↓ to navigate · enter to view · esc to close"])
+        privacy = '\n'.join([self.RULE, "  Data privacy", "", "    Help improve our AI models: ON",
+                             "  ❯ Help improve our AI models: OFF ✔", "", "  enter to confirm · esc to cancel"])
+        for screen in (hooks, privacy):
+            self.assertEqual(parsing.prompt_row(screen, None), (None, None))
+            self.assertIsNotNone(approvals.parse(screen))
+
+    def test_a_command_echoed_above_a_page_is_not_the_prompt(self):
+        screen = '\n'.join(["  ⎿  Closed memory", "", "❯ /plugin", self.RULE,
+                            "  Installing the Claude Code extension in VS Code… (esc to stop waiting)"])
+        self.assertEqual(parsing.prompt_row(screen, None), (None, None))
+
+    def test_a_page_taller_than_the_pane_is_still_open(self):
+        screen = '\n'.join(["  ⎿  Closed memory", self.RULE, "  Settings  Status   Config   Usage   Stats", "",
+                            "  Current session", "  ████████████┃██████    72% used",
+                            "  Resets 5:30pm · 2h 25m of 5h", "", "  Usage credits",
+                            "  You're out of usage credits · /usage-credits to buy more        ↓"])
+        self.assertTrue(parsing.claude_page(screen))
+        self.assertTrue(parsing.cli_owns_screen(screen, None, self.CLAUDE))
+        # The prompt back under its rules: the page has closed.
+        closed = '\n'.join(["  ⎿  Status dialog dismissed", '─'*100, "❯ ", '─'*100, "  ? for shortcuts"])
+        self.assertFalse(parsing.claude_page(closed))
+        self.assertFalse(parsing.cli_owns_screen(closed, None, self.CLAUDE))

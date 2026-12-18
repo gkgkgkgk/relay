@@ -3,6 +3,7 @@
 The CLI keeps the session. This view reads its screen and forwards keys."""
 from concurrent.futures import ThreadPoolExecutor
 import math
+from pathlib import Path
 import re
 import time
 from urllib.parse import urlparse,unquote
@@ -13,11 +14,13 @@ from gi.repository import Gtk, Gdk, GLib, Pango, GdkPixbuf, Vte
 from relay import ICONS
 from relay.prefs import FAMILIES
 from relay.data.usage import agy_quota
+from relay.data import questions
+from relay.ui.questions import ReplyCard
 from relay.agents import actions, antigravity, approvals
-from relay.agents.activity import VOICE_KEYS, interrupt_footer
+from relay.agents.activity import VOICE_KEYS, infer, interrupt_footer
 from relay.agents.parsing import (GENERIC, _ART, _META, _PROMPT, _RULE, _SCREEN_RULE, _SCROLL_COUNT, cli_owns_screen, cli_region, new_rows,
-                                 cli_title, input_field, line_key, mask_images, parse_screen,
-                                 prompt_frame, prompt_is_empty, prompt_row, reflow_prose, relay_hints,
+                                 cli_title, diff_shade, fence_code, input_field, line_key, mark_seen, mask_images, parse_screen, SEEN_LINE,
+                                 prompt_frame, prompt_is_empty, prompt_ready, prompt_row, reflow_prose, relay_hints,
                                  runs_markup, screen_runs, status_color, footer_hints)
 from relay.ui import attachments, fx
 from relay.ui.dictation import Voice
@@ -25,6 +28,7 @@ from relay.ui import mic_level
 from relay.ui.widgets import clear
 from relay.ui.preview import IMAGES
 
+THUMB = 40      # px: the height of a picture of what an agent looked at
 _DECODER = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-preview')
 _INLINE = re.compile(r'\*\*([^*]+)\*\*|`([^`]+)`|\*([^*]+)\*|(!?)\[([^\]]*)\]\(([^)]+)\)')
 
@@ -75,7 +79,7 @@ def menu_header(menu,screen,before):
     """(question, context, start) for a menu's card. A frameless picker like
     Codex's /model has its title just above its options and transcript above
     that, so start where the screen changed since the last prompt."""
-    since = new_rows(screen,before) if before and menu.kind!='approval' else None
+    since = new_rows(screen,before) if before and menu.kind=='choice' else None
     if since is None or since<=menu.start:
         return menu.question,menu.context,menu.start
     rows = screen.splitlines()
@@ -93,13 +97,13 @@ def menu_header(menu,screen,before):
 def picker_notes(menu,screen):
     """Lines a picker shows between its options and its key hints, with the
     CLI's key words in Relay's form: "● High effort  ← →  adjust"."""
-    if menu.kind=='approval':
+    if menu.kind!='choice':
         return ()
     rows = screen.splitlines()
     _,end,hints,_ = cli_region(screen)
     notes = []
     for row in reversed(rows[menu.start:hints]):
-        if _OPTION_ROW.match(row) or row.lstrip().startswith('▸'):
+        if _OPTION_ROW.match(row) or approvals._TOGGLE_ROW.match(row):
             break
         if row.strip() and not _SCROLL_COUNT.match(row):
             notes.insert(0,re.sub(r'\s*←/→ to (\w+)',r'   ← →  \1',row.strip()))
@@ -171,7 +175,7 @@ class LiveView(Gtk.Box):
         self.relay_button.add_css_class('relay-calls')
         chip = Gtk.Box(spacing=9)
         self.relay_parts = {}
-        for key,icon in (('calls','relay-mark'),('terminals','terminal'),('shown','display')):
+        for key,icon in (('calls','relay-mark'),('terminals','terminal'),('shown','display'),('handoffs','handoff')):
             part = Gtk.Box(spacing=4)
             part.append(Gtk.Image(file=str(ICONS/f'{icon}.svg'),pixel_size=12 if key=='calls' else 11))
             count = Gtk.Label()
@@ -208,7 +212,8 @@ class LiveView(Gtk.Box):
         self.relay_rows = {}        # tab -> [(row widget, kind, thing)]
         self.relay_tabs = {}        # tab -> its toggle in the segment bar
         self.relay_cursor = -1      # the row the keys are on; -1 is the tab bar
-        self.relay_choosing = None  # the terminal whose choices are open below it
+        self.relay_choosing = None
+        self.other_handoffs = False
         header.append(self.relay_button)
         self.find_bar = Gtk.Box(spacing=6,visible=False)
         self.find_bar.add_css_class('find-bar')
@@ -239,14 +244,30 @@ class LiveView(Gtk.Box):
         self.output.add_css_class('transcript')
         self.buf = self.output.get_buffer()
         self.end_mark = self.buf.create_mark('end',self.buf.get_end_iter(),False)
+        # Every line wraps, as in a terminal: no line is wider than the pane.
+        # Tables and boxes with words wrap between words; pure drawing, a
+        # border or a logo, wraps at the edge the way a terminal wraps it.
         self.buf.create_tag('grid',family='monospace',pixels_above_lines=1,pixels_below_lines=1,
-                            wrap_mode=Gtk.WrapMode.NONE,foreground=self.brand.accent)
+                            foreground=self.brand.accent)
+        self.buf.create_tag('art',family='monospace',pixels_above_lines=1,pixels_below_lines=1,
+                            wrap_mode=Gtk.WrapMode.CHAR,foreground=self.brand.accent)
         self.heading_tag = self.buf.create_tag('heading',weight=700,foreground=self.brand.accent,pixels_above_lines=9,pixels_below_lines=4)
-        self.code_tag = self.buf.create_tag('code',family='monospace',foreground='#c3d9e8',paragraph_background='#1c2127',left_margin=10,pixels_above_lines=2,pixels_below_lines=2)
-        self.buf.create_tag('added',foreground='#a3dbad',paragraph_background='#1b3224')
-        self.buf.create_tag('removed',foreground='#f3aaa8',paragraph_background='#392323')
-        self.buf.create_tag('hunk',foreground='#9fc6f9',paragraph_background='#1f2c3d')
+        # Code and diffs sit in one solid band: the same margins, no gaps between lines.
+        block = dict(family='monospace',left_margin=10,right_margin=10,pixels_above_lines=0,
+                     pixels_below_lines=0,pixels_inside_wrap=0)
+        self.code_tag = self.buf.create_tag('code',foreground='#c3d9e8',paragraph_background='#1c2127',**block)
+        self.buf.create_tag('added',foreground='#a3dbad',paragraph_background='#1b3224',**block)
+        self.buf.create_tag('removed',foreground='#f3aaa8',paragraph_background='#392323',**block)
+        self.buf.create_tag('hunk',foreground='#9fc6f9',paragraph_background='#1f2c3d',**block)
+        # Lines the CLI itself paints as added or removed, such as Claude Code's edits: the
+        # same bands, keeping the CLI's own text colors.
+        self.buf.create_tag('added_line',paragraph_background='#1b3224')
+        self.buf.create_tag('removed_line',paragraph_background='#392323')
+        # A block's language, small, above it.
+        self.buf.create_tag('fence',foreground='#9a9a9a',scale=.8,left_margin=10,pixels_above_lines=6,
+                            pixels_below_lines=2,weight=600)
         self.images,self.cache,self.pending = [],{},{}
+        self.thumbs,self.thumbs_waiting,self.seen_shown = {},{},{}
         self.buf.create_tag('user',paragraph_background='#292c30',foreground='#fafafa',
                             left_margin=10,right_margin=10,pixels_above_lines=2,pixels_below_lines=2)
         self.buf.create_tag('user_first',pixels_above_lines=7)
@@ -272,6 +293,9 @@ class LiveView(Gtk.Box):
         self.find_tag = self.buf.create_tag('find_match',background='#4d4329',foreground='#fff3cf')
         self.find_current_tag = self.buf.create_tag('find_current',background='#8f6b29',foreground='#ffffff')
         self.scroll = Gtk.ScrolledWindow(child=self.output,vexpand=True,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        # The transcript never scrolls sideways: every line wraps, and with
+        # no scrollbar there'd be no way back.
+        self.scroll.get_hadjustment().connect('value-changed',lambda a: a.get_value() and a.set_value(0))
         self.scroll_overlay = Gtk.Overlay(child=self.scroll,vexpand=True)
         self.jump_btn = Gtk.Button(label='↓ Jump to bottom',focus_on_click=False,visible=False,
                                    halign=Gtk.Align.END,valign=Gtk.Align.END,
@@ -297,6 +321,9 @@ class LiveView(Gtk.Box):
         self.repaint_deadline = None
         adj.connect('value-changed',self.scrolled)
         adj.connect('changed',self.bounds_changed)
+        # Scrolling past the top loads earlier turns from the CLI's log.
+        self.scroll.connect('edge-overshot',lambda _w,pos: pos==Gtk.PositionType.TOP and self.load_earlier())
+        self.anchor_line = None
         # A layout change (an attachment, menu, pill or font change) can move
         # the adjustment just like a scroll. Only user input changes follow mode.
         drag = Gtk.GestureClick(button=0)
@@ -370,7 +397,13 @@ class LiveView(Gtk.Box):
         self.screen_retry = None
         self.prompt_screen = None
         self.menu_header = None
-        pane.append(self.choice)
+        # The chat is an overlay. Its minimum height can exceed the tile
+        # unless the entire prompt, including its header and hints, can scroll.
+        self.choice_scroll = Gtk.ScrolledWindow(child=self.choice,visible=False,
+            propagate_natural_height=True,max_content_height=460,hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.choice.bind_property('visible',self.choice_scroll,'visible')
+        self.choice_scroll.get_vadjustment().connect('changed',lambda *_: self.reveal_answer(self.choice_key))
+        pane.append(self.choice_scroll)
         pane.append(self.slash_box)
         pane.append(self.screen_card)
         pane.append(self.panel)
@@ -378,6 +411,8 @@ class LiveView(Gtk.Box):
         self.queue_scroll = Gtk.ScrolledWindow(child=self.queue_box,propagate_natural_height=True,
                               max_content_height=128,hscrollbar_policy=Gtk.PolicyType.NEVER)
         pane.append(self.queue_scroll)
+        self.reply_card = ReplyCard(self.send_answer,self.dismiss_question)
+        pane.append(self.reply_card)
         self.bottom = bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6)
         bottom.add_css_class('draft')
         pane.append(bottom)
@@ -466,6 +501,43 @@ class LiveView(Gtk.Box):
 
     def focus_input(self):
         (self.session.term if self.session.direct else self.editor).grab_focus()
+
+    def dismiss_question(self,request):
+        self.session.dismissed_question = request
+        self.reply_card.show_request(None)
+        self.editor.grab_focus()
+
+    def send_answer(self,request,answers):
+        s = self.session
+        if (self.window.composer is not self or self.reply_card.request!=request or s.sending or
+                s.direct or not all(map(questions.safe,answers))):
+            return
+        if not request.thread and questions.reply_choices(parse_screen(s.screen(),s.cursor_line())[0])!=request:
+            self.changed()
+            return
+        # A choice is ordinary user text. A leading slash, bang or digit
+        # in an agent-provided option must never be treated as a CLI action.
+        text = 'My answer: '+answers[0] if len(answers)==1 else 'My answers:\n'+'\n'.join(
+            f'{i}. {value}' for i,value in enumerate(answers,1))
+        self.window._submit_payload(self,s,text,text,[],reply=request)
+
+    def render_question(self,mode,screen,cursor,text):
+        s = self.session
+        if mode or self.passive or s.state=='approval' or self.brand.provider not in ('agy','claude','codex'):
+            self.reply_card.set_visible(False)
+            return
+        request = s.question if self.brand.provider=='codex' else None
+        # A question in a reply waits for you only once the turn is over: while
+        # the agent is still working, its input row is there but it isn't asking.
+        if (not request and s.state!='working' and infer(screen)!='working'
+                and prompt_ready(screen,cursor,self.brand)):
+            request = questions.reply_choices(text)
+        if request==s.dismissed_question:
+            request = None
+        elif not request and s.dismissed_question and not s.dismissed_question.thread:
+            s.dismissed_question = None
+        self.reply_card.show_request(request)
+        self.reply_card.set_visible(bool(request))
 
     def render_queue(self):
         while child := self.queue_box.get_first_child():
@@ -572,6 +644,8 @@ class LiveView(Gtk.Box):
             self.window.input_done(self.session)
         self.session.direct = mode
         self.bottom.set_visible(not mode and not self.passive)
+        if mode:
+            self.reply_card.set_visible(False)
         if mode=='screen':
             self.choice.set_visible(False)
             self.slash_box.set_visible(False)
@@ -622,10 +696,14 @@ class LiveView(Gtk.Box):
                 if menu.kind!='approval' and hints<end:
                     # A picker names its own keys, like /model's "s to use this
                     # session only". Show those, since every key reaches the CLI.
-                    parts = [relay_hints(rows[hints:end]),'or click']
+                    parts = [relay_hints(rows[hints:end])]
+                    if menu.options and menu.answer is None:
+                        parts.append('or click')
                 hint = Gtk.Label(label='     '.join(parts),xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
                 hint.add_css_class('hint')
                 self.choice.append(hint)
+                self.choice_scroll.get_vadjustment().set_value(0)
+                GLib.idle_add(self.reveal_answer,self.choice_key)
             self.footer.hide()
             self.follow = was_following
             if was_following:
@@ -658,6 +736,20 @@ class LiveView(Gtk.Box):
                 self.to_bottom()
         self.focus_input()
         return None
+
+    def reveal_answer(self,key):
+        """Keep the active row reachable when a long card is rebuilt."""
+        if key is None or self.choice_key!=key or not self.choice.get_mapped():
+            return False
+        card = self.choice.get_first_child()
+        target = card.answer_target
+        if target:
+            ok,bounds = target.compute_bounds(self.choice)
+            if ok:
+                adj = self.choice_scroll.get_vadjustment()
+                y = bounds.get_y()
+                adj.clamp_page(y,y+min(bounds.get_height(),adj.get_page_size()))
+        return False
 
     def panel_to_bottom(self):
         adj = self.panel.get_vadjustment()
@@ -856,7 +948,7 @@ class LiveView(Gtk.Box):
         parent = self.bottom.get_parent()
         if parent is not self.pane:
             parent.remove(self.bottom)
-            self.pane.insert_child_after(self.bottom,self.queue_scroll)
+            self.pane.insert_child_after(self.bottom,self.reply_card)
         self.passive = passive
         self.bottom.set_visible(not passive and not self.session.direct)
 
@@ -950,7 +1042,7 @@ class LiveView(Gtk.Box):
         about = item['title']
         if item.get('path'):
             about += f' ({item["path"]})'
-        head = f'(About what you showed: "{about}")'
+        head = item.get('about') or f'(About what you showed: "{about}")'
         quote = '\n'.join('> '+line for part in picked for line in part.strip('\n').splitlines())
         return '\n'.join([head]+([quote] if quote else []))+'\n\n'+text
 
@@ -977,9 +1069,15 @@ class LiveView(Gtk.Box):
         return False
 
     def relay_opened(self):
-        want = self.relay_want or ('shown' if any(not d['seen'] for d in self.session.displays) else None)
+        rows = self.relay_rows.get('handoffs',[])
+        near = any(k=='limit' for _r,k,_t in rows)
+        waiting = any(k=='catch' for _r,k,t in rows)
+        want = self.relay_want or ('handoffs' if near else
+                                   'shown' if any(not d['seen'] for d in self.session.displays) else
+                                   'handoffs' if waiting else None)
         self.relay_want = None
-        if self.relay_choosing is not None:
+        if self.relay_choosing is not None or self.other_handoffs:
+            self.other_handoffs = False
             self.relay_choosing = None
             self.render_relay(force=True)
         if want in self.relay_tabs:
@@ -1011,7 +1109,10 @@ class LiveView(Gtk.Box):
             if kind=='choice':
                 hint.set_text('↑ ↓  Move    Enter  Choose    Esc  Back')
             else:
-                hint.set_text(tabs+'↑ ↓  Move    '+{'terminal':'Enter  Access',
+                hint.set_text(tabs+'↑ ↓  Move    '+{'terminal':'Enter  Access','track':'Enter  Options',
+                                                    'catch':'Enter  Catch up','others':'Enter  Toggle',
+                                                    'connect':'Enter  Settings',
+                                                    'limit':'Enter  Options','wrap':'Enter  Wrap up',
                                                     'call':'Enter  Answer'}.get(kind,'Enter  Open')+'    Esc  Close')
         if 0<=self.relay_cursor<len(rows):
             # Keep the row in view as the keys move down a long list.
@@ -1054,16 +1155,40 @@ class LiveView(Gtk.Box):
             row,kind,thing = here
             if kind=='shown':
                 row.emit('clicked')
-            elif kind=='terminal':
+            elif kind=='others':
+                self.toggle_handoffs()
+            elif kind=='catch':
+                self.relay_button.popdown()
+                self.window.handoff_choice(self.session,thing.track,'catch')
+            elif kind=='wrap':
+                self.relay_button.popdown()
+                self.window.wrap_up(self.session)
+            elif kind=='connect':
+                self.relay_button.popdown()
+                self.window.settings('agents')
+            elif kind=='history':
+                self.relay_button.popdown()
+                self.window.project_history(self.session)
+            elif kind in ('terminal','track','limit'):
                 # Its choices open as rows below it: the same keys pick one.
                 self.relay_choosing = thing
                 self.render_relay(force=True)
                 choices = [i for i,(_r,k,t) in enumerate(self.relay_rows_here()) if k=='choice']
                 # Not shared yet: the cursor starts on View, the likely choice.
-                want = thing.level if thing.shared else 'view'
+                want = (thing.choices[0] if kind in ('track','limit') else thing.level if thing.shared else 'view')
                 current = [i for i in choices if self.relay_rows_here()[i][2][1]==want]
                 self.relay_cursor = (current or choices)[0]-1
                 self.move_relay(1)
+            elif kind=='choice' and thing[0].key[0] in ('track','limit'):
+                row,choice = thing
+                self.relay_choosing = None
+                if choice not in ('dismiss','done','later'):
+                    self.relay_button.popdown()
+                self.window.handoff_choice(self.session,row.track,choice)
+                if choice in ('dismiss','done','later'):
+                    self.render_relay(force=True)
+                    self.relay_cursor = -1
+                    self.move_relay(1)
             elif kind=='choice':
                 link,choice = thing
                 self.relay_choosing = None
@@ -1084,19 +1209,42 @@ class LiveView(Gtk.Box):
             return True
         return False
 
+    def toggle_handoffs(self):
+        self.other_handoffs = not self.other_handoffs
+        self.relay_choosing = None
+        self.render_relay(force=True)
+        self.relay_cursor = next((i for i,(_,k,_) in enumerate(self.relay_rows_here()) if k=='others'),0)
+        self.move_relay(0)
+
     def relay_back(self):
         """Esc with a terminal's choices open closes them, back on its row."""
         link = self.relay_choosing
         if link is None:
+            if self.relay_page=='handoffs' and self.other_handoffs:
+                self.toggle_handoffs()
+                return True
             return False
         self.relay_choosing = None
         self.render_relay(force=True)
         rows = self.relay_rows_here()
-        self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if k=='terminal' and t.key==link.key),0)
+        self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows)
+                                  if k in ('terminal','track','limit') and t.key==link.key),0)
         self.move_relay(0)
         return True
 
-    def relay_pages(self,calls,linked,displays):
+    def handoff_rows(self):
+        """The project's handoffs as this chat sees them: work no chat is carrying
+        (the warning), work this chat carries, and parallel work."""
+        from relay.ui import handoffs as hand
+        from relay.connection import alive
+        app = self.window.app
+        conn,store = app.connection,getattr(app,'tracks',None)
+        if conn is None or store is None or self.brand is None:
+            return None,[]
+        primary,others = store.handoffs(self.window.path,conn.carrier(self.session),alive)
+        return (hand.TrackRow(*primary) if primary else None),[hand.TrackRow(*r) for r in others]
+
+    def relay_pages(self,calls,linked,displays,handoff=None,near=None,past=0,connected=True):
         """name -> rows for each kind there is: shown, terminals, calls.
         Times show once, where they change."""
         from relay.ui import links as link_ui
@@ -1118,6 +1266,11 @@ class LiveView(Gtk.Box):
                 line.append(Gtk.Image(file=str(ICONS/f'show-{item.get("type","doc")}.svg'),pixel_size=14))
                 line.append(Gtk.Label(label=item['title'],xalign=0,hexpand=True,
                                       ellipsize=Pango.EllipsizeMode.END,max_width_chars=36))
+                if item.get('looked'):
+                    # Not shown to you: what the agent looked at itself.
+                    tag = Gtk.Label(label='looked at')
+                    tag.add_css_class('dim-meta')
+                    line.append(tag)
                 when,last = stamp(item['at'],last)
                 line.append(when)
                 row.set_child(line)
@@ -1127,16 +1280,69 @@ class LiveView(Gtk.Box):
                 row.connect('clicked',open_it)
                 rows.append((row,'shown',item))
             pages['shown'] = rows
+        def pick(row):
+            # A click does what Enter does on that row.
+            def picked(*_a):
+                self.relay_cursor = [r for r,_k,_t in self.relay_rows_here()].index(row)
+                self.relay_key(Gdk.KEY_Return,Gdk.ModifierType(0))
+            press = Gtk.GestureClick()
+            press.connect('released',picked)
+            row.add_controller(press)
+        if handoff is not None:
+            from relay.ui import handoffs as hand
+            rows = []
+            # A limit coming close comes first: it's the one thing with a clock on it.
+            for r in [hand.LimitRow(near,connected)] if near else []:
+                line = hand.limit_row(r)
+                line.add_css_class('relay-row')
+                pick(line)
+                rows.append((line,'limit',r))
+                if self.relay_choosing is not None and self.relay_choosing.key==r.key:
+                    for choice_line,choice in hand.choice_rows(r):
+                        pick(choice_line)
+                        rows.append((choice_line,'choice',(r,choice)))
+            primary,others = handoff
+            def add(line,kind,item=None):
+                line.add_css_class('relay-row')
+                pick(line)
+                rows.append((line,kind,item))
+            def track(r):
+                if r is primary and r.role=='loose':
+                    add(hand.track_row(r,catch=True),'catch',r)
+                    add(hand.options_row(),'track',r)
+                else:
+                    add(hand.track_row(r),'track',r)
+                if self.relay_choosing is not None and self.relay_choosing.key==r.key:
+                    for choice_line,choice in hand.choice_rows(r):
+                        if r is primary and choice=='catch':
+                            continue
+                        pick(choice_line)
+                        rows.append((choice_line,'choice',(r,choice)))
+            if primary:
+                track(primary)
+            if not connected:
+                # Without Relay's tools it can catch up (the handoff goes in the
+                # message) but can't write one: say so, and where to fix it,
+                # once: near a limit, that row already offers it.
+                if not near:
+                    add(hand.connect_row(self.brand.name),'connect')
+            elif not near and (not primary or primary.role!='mine'):
+                # Near a limit, the limit row's Hand off now is this.
+                add(hand.wrap_row(),'wrap')
+            if 0<len(others)<=3:
+                for r in others:
+                    track(r)
+            elif others:
+                add(hand.plain_row(f'Other handoffs  ·  {len(others)}',
+                                   'Hide list' if self.other_handoffs else 'Show list'),'others')
+                if self.other_handoffs:
+                    for r in others:
+                        track(r)
+            if past:
+                add(hand.history_row(past),'history')
+            pages['handoffs'] = rows
         if linked:
             rows = []
-            def pick(row):
-                # A click does what Enter does on that row.
-                def picked(*_a):
-                    self.relay_cursor = [r for r,_k,_t in self.relay_rows_here()].index(row)
-                    self.relay_key(Gdk.KEY_Return,Gdk.ModifierType(0))
-                press = Gtk.GestureClick()
-                press.connect('released',picked)
-                row.add_controller(press)
             for l in linked:
                 row = link_ui.link_row(l,self.session)
                 row.add_css_class('relay-row')
@@ -1180,18 +1386,46 @@ class LiveView(Gtk.Box):
         if conn and self.brand:
             linked += conn.unshared(self.session)     # share one before the agent asks
         displays = self.session.displays
+        looked = [self.seen_display(i) for i in self.session.seen[-12:]]
         unseen = sum(not d['seen'] for d in displays)
         on = [l for l in linked if l.shared and l.level!='off']
-        self.relay_button.set_visible(bool(calls or linked or displays))
+        handoff = self.handoff_rows()
+        primary,others = handoff
+        waiting = bool(primary and primary.role=='loose')
+        tracks = ([primary] if primary else [])+others
+        offer = conn is not None and self.brand is not None     # wrap up is always offered
+        near = self.window.near(self.session) if offer else None
+        store = getattr(self.window.app,'tracks',None)
+        past = len(store.all(self.window.path,settled=True)) if offer and store else 0
+        self.relay_button.set_visible(bool(calls or linked or displays or looked or tracks or offer))
+        # Settings can connect it only when its harness isn't set up: an agent
+        # that's set up but still starting connects by itself in a moment.
+        connected = self.window.reaches(self.session)
         shown = (len(calls),tuple((l.term.tab_id,l.level,l.shared,l.term.title) for l in linked),
-                 len(displays),unseen)
-        if not (calls or linked or displays) or shown==self.relay_shown and not force:
+                 len(displays),unseen,id(self.session.seen),tuple((r.track.id,r.role,r.track.updated,r.track.title) for r in tracks),
+                 near and (near.key,near.title,near.meta),past,connected)
+        if not (calls or linked or displays or looked or tracks or offer) or shown==self.relay_shown and not force:
             return
         fresh = self.relay_shown is not None and len(calls)>self.relay_shown[0]
         self.relay_shown = shown
-        counts = {'calls':len(calls),'terminals':len(on),'shown':len(displays)}
+        counts = {'calls':len(calls),'terminals':len(on),'shown':len(displays)+len(looked),'handoffs':int(waiting)}
         for key,(part,count) in self.relay_parts.items():
-            part.set_visible(bool(counts[key]) or key=='calls' or key=='terminals' and bool(linked))
+            part.set_visible(bool(counts[key]) or key=='calls' or key=='terminals' and bool(linked)
+                             or key=='handoffs' and bool(tracks))
+            if key=='handoffs':
+                # Work no chat is carrying: amber, like anything else that needs you.
+                (part.add_css_class if waiting or near else part.remove_css_class)('waiting')
+                part.set_visible(part.get_visible() or bool(near))
+                if near:
+                    # Close to a limit, the chip says so itself: there's a clock on it.
+                    count.set_text(f'{near.chip} · Hand off' if connected else near.chip)
+                    count.set_visible(True)
+                    if not part.has_css_class('near') and self.window.app.prefs.animate:
+                        part.add_css_class('near-pop')
+                        GLib.timeout_add(2400,lambda p=part: p.remove_css_class('near-pop') or False)
+                    part.add_css_class('near')
+                    continue
+                part.remove_css_class('near')
             count.set_text(str(counts[key]) if counts[key] else '')
             count.set_visible(bool(counts[key]))
         self.relay_dot.set_visible(bool(unseen))
@@ -1204,17 +1438,24 @@ class LiveView(Gtk.Box):
             tip.append('share a terminal')
         if displays:
             tip.append(plural(len(displays),'thing')+' shown'+(f', {unseen} new' if unseen else ''))
+        if looked:
+            tip.append(plural(len(self.session.seen),'image')+' looked at')
+        if waiting:
+            tip.append('Catch up on '+primary.track.title)
+        if near:
+            tip.insert(0,near.tip)
         self.relay_button.set_tooltip_text(f'{self.brand.name} and Relay · '+' · '.join(tip)+'  ·  Ctrl Shift S')
         clear(self.relay_body)
-        pages = self.relay_pages(calls,linked,displays)
+        pages = self.relay_pages(calls,linked,sorted(displays+looked,key=lambda d:d['at']),
+                                 handoff if offer else None,near,past,connected)
         stack = Gtk.Stack(vhomogeneous=False,hhomogeneous=True)
         bar = Gtk.Box(spacing=0,halign=Gtk.Align.START)
         bar.add_css_class('linked')
         bar.add_css_class('relay-segments')
         self.relay_rows,self.relay_tabs = pages,{}
         first = None
-        icons = {'shown':'display','terminals':'terminal','calls':'relay-mark'}
-        names = {'shown':'Shown to you','terminals':'Terminals','calls':'Calls to Relay'}
+        icons = {'shown':'display','handoffs':'handoff','terminals':'terminal','calls':'relay-mark'}
+        names = {'shown':'Shown to you','handoffs':'Handoffs','terminals':'Terminals','calls':'Calls to Relay'}
         for name,rows in pages.items():
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
             for row,_kind,_thing in rows:
@@ -1223,8 +1464,9 @@ class LiveView(Gtk.Box):
             tab = Gtk.ToggleButton(focusable=False,tooltip_text=names[name])
             face = Gtk.Box(spacing=5)
             face.append(Gtk.Image(file=str(ICONS/f'{icons[name]}.svg'),pixel_size=12))
-            face.append(Gtk.Label(label=str(sum(k=='shown' or k=='call' or k=='terminal' and t.shared
-                                                for _r,k,t in rows))))
+            if name!='handoffs':
+                face.append(Gtk.Label(label=str(sum(k in ('shown','call') or k=='terminal' and t.shared
+                                                    for _r,k,t in rows))))
             if name=='shown' and unseen:
                 dot = Gtk.Label(label='•')
                 dot.add_css_class('unseen-dot')
@@ -1255,6 +1497,7 @@ class LiveView(Gtk.Box):
         # While it's open, the user's tab stays put.
         open_now = self.relay_button.get_active()
         page = (self.relay_page if self.relay_page in pages and open_now
+                else 'handoffs' if near and 'handoffs' in pages
                 else 'shown' if unseen and 'shown' in pages
                 else self.relay_picked if self.relay_picked in pages else next(iter(pages)))
         self.relay_page = None
@@ -1414,6 +1657,8 @@ class LiveView(Gtk.Box):
     def scrolled(self,adj):
         if self._updating or self._programmatic_scroll:
             return
+        if adj.get_value()<=1 and adj.get_upper()>adj.get_page_size()+1:
+            self.load_earlier()
         if self.dragging_scrollbar or GLib.get_monotonic_time()<self.scroll_input_until:
             self.scroll_revision += 1
             self.follow = adj.get_value()+adj.get_page_size()>=adj.get_upper()-2
@@ -1468,6 +1713,9 @@ class LiveView(Gtk.Box):
 
     def wheel(self,controller,dx,dy):
         adj = self.scroll.get_vadjustment()
+        if dy<0 and adj.get_value()<=1:
+            # Up at the top, even when there's too little to scroll: earlier turns.
+            self.load_earlier()
         self.scroll_revision += 1
         if controller.get_unit()!=Gdk.ScrollUnit.WHEEL:
             self.stop_wheel()
@@ -1495,9 +1743,27 @@ class LiveView(Gtk.Box):
             self.update_jump()
         return True
 
+    def load_earlier(self):
+        """At the top of what the CLI drew: bring in the turns before it, keeping
+        your place on the line you were reading."""
+        s = self.session
+        if self.brand is None or self.brand.provider not in ('claude','codex') or s.earlier_done:
+            return
+        def loaded(added):
+            if not (added and self.running and self.session is s):
+                return
+            adj = self.scroll.get_vadjustment()
+            top,_ = self.output.get_line_at_y(int(adj.get_value()))
+            self.anchor_line = (top.get_line(),len(self.rendered_lines))
+            self.follow = False
+            self.changed()
+        s.load_earlier(loaded)
+
     def page(self,down):
         self.stop_wheel()
         adj = self.scroll.get_vadjustment()
+        if not down and adj.get_value()<=1:
+            self.load_earlier()
         self.scroll_revision += 1
         if not down and adj.get_value()>0:
             self.follow = False
@@ -1541,6 +1807,8 @@ class LiveView(Gtk.Box):
         screen,cursor = self.window.visible_text(self.session),self.session.cursor_line()
         mode = self.session.direct
         detected_menu = approvals.parse(screen)
+        if detected_menu and detected_menu.kind in ('approval','question'):
+            mode = 'choice'
         if mode=='slash':
             screen,cursor = prompt_frame(screen,cursor)
         palette = approvals.parse_slash(screen,cursor) if mode=='slash' else None
@@ -1577,13 +1845,17 @@ class LiveView(Gtk.Box):
             if prompted:
                 # Rows unchanged from here on are transcript when a CLI screen opens.
                 self.prompt_screen = screen
-            if (self.session.direct in ('screen','slash') and not palette and detected_menu is None
-                    and not prompted):
+            # A partly painted option such as "› 1. Yes" also looks like
+            # a composer. Hold the previous card briefly until the grid settles.
+            leaving_menu = (self.session.direct=='choice' and self.current_menu is not None
+                            and not prompt_is_empty(screen,cursor,self.brand))
+            if (not palette and detected_menu is None and
+                    (leaving_menu or self.session.direct in ('screen','slash') and not prompted)):
                 # Running a command or closing its screen, the CLI repaints
                 # before its prompt or its next screen is up. Hold what's
                 # shown over those frames rather than flash them.
                 if self.screen_leaving is None:
-                    self.screen_leaving = now+450000
+                    self.screen_leaving = now+(150000 if leaving_menu else 450000)
                 if now<self.screen_leaving:
                     self.retry_screen(self.screen_leaving-now)
                     return False
@@ -1636,6 +1908,7 @@ class LiveView(Gtk.Box):
                     start = self.menu_header[2]
                 screen,cursor = '\n'.join(screen.rstrip().splitlines()[:start]),None
         text,footer,thinking = parse_screen(screen,cursor)
+        self.render_question(mode,screen,cursor,text)
         # The spinner can be the only change on a redraw. Sample the live
         # session on its leading edge so the pill, Stop and queue agree even
         # before the next periodic poll. Never infer work over a menu.
@@ -1671,13 +1944,17 @@ class LiveView(Gtk.Box):
             history = self.session.scrollback
             if not mode:
                 self.session.capture_transcript(text)
+                self.session.refresh_code()
+                self.session.refresh_seen()
+            blocks = self.session.code_blocks
             # Only reflow the live tail. A frozen prefix ends at a paragraph
             # boundary outside fenced code and survives subsequent repaints.
-            key = (cols,history.discarded)
+            key = (cols,history.discarded,history.prepended,id(blocks))
             if self.reflow_key!=key:
                 self.reflow_start,self.reflow_prefix,self.reflow_key = 0,'',key
             def flow(value):
-                return reflow_prose(value,cols,self.brand.provider,self.session.colors,self.session.bg_lines)
+                return reflow_prose(fence_code(value,blocks),cols,self.brand.provider,self.session.colors,
+                                    self.session.bg_lines)
             if len(history.history)-self.reflow_start>320:
                 fence = False
                 boundary = self.reflow_start
@@ -1691,6 +1968,8 @@ class LiveView(Gtk.Box):
                     self.reflow_prefix += flow('\n'.join(history.history[self.reflow_start:boundary]))+'\n'
                     self.reflow_start = boundary
             text = self.reflow_prefix+flow('\n'.join(history.history[self.reflow_start:]+text.splitlines()))
+            # What the agent looked at, on a line under the row where it looked.
+            text = mark_seen(text,self.session.seen)
         if text==self.last:
             return False
         adj = self.scroll.get_vadjustment()
@@ -1746,8 +2025,12 @@ class LiveView(Gtk.Box):
                     first = n==0 or not user_flags[n-1]
                     last = n==len(tail)-1 or not user_flags[n+1]
                     self._write_user_line(line,first,last)
+                elif diff and not fence and line.startswith(('+++ ','--- ')):
+                    self.write(' '+line,'hunk')
                 elif diff and not fence and line.startswith(('+','-','@@')):
-                    self.write(line,{'-':'removed','+':'added','@':'hunk'}[line[0]])
+                    self.write(' '+line,{'-':'removed','+':'added','@':'hunk'}[line[0]])
+                elif not code and (looked:=SEEN_LINE.match(line)):
+                    self.seen_line(looked[1])
                 else:
                     self.format_line(line,code,fence)
         finally:
@@ -1756,7 +2039,8 @@ class LiveView(Gtk.Box):
         self.last = text
         if self.find_bar.get_visible() and self.find_entry.get_text():
             self.update_find(scroll=False)
-        if not follow and had_last:
+        if not follow and had_last and lines[-3:]!=old[-3:]:
+            # Only a change at the bottom is new output: not earlier turns arriving above.
             self.unseen_output = True
         if append and self.session.animate and self.buf.get_char_count()>old_size and self.get_settings().get_property('gtk-enable-animations'):
             self.buf.remove_tag(self.fresh,*self.buf.get_bounds())
@@ -1773,12 +2057,20 @@ class LiveView(Gtk.Box):
                 self.to_bottom()
         else:
             revision = self.scroll_revision
+            anchor,self.anchor_line = self.anchor_line,None
             def restore():
                 if self.running and not self.follow and revision==self.scroll_revision:
                     a = self.scroll.get_vadjustment()
                     self._programmatic_scroll = True
                     try:
-                        a.set_value(min(position,max(0.0,a.get_upper()-a.get_page_size())))
+                        if anchor:
+                            # Earlier turns came in above: the line you were on stays put.
+                            line,count = anchor
+                            at = self.buf.get_iter_at_line(max(0,line+len(lines)-count))[1]
+                            y,_ = self.output.get_line_yrange(at)
+                            a.set_value(min(y,max(0.0,a.get_upper()-a.get_page_size())))
+                        else:
+                            a.set_value(min(position,max(0.0,a.get_upper()-a.get_page_size())))
                     finally:
                         self._programmatic_scroll = False
                 return False
@@ -1788,6 +2080,9 @@ class LiveView(Gtk.Box):
             finally:
                 self._programmatic_scroll = False
             GLib.idle_add(restore)
+            if anchor:
+                # Lines just added may be measured only after a frame or two: settle again.
+                GLib.timeout_add(120,restore)
         self.update_jump()
         return False
 
@@ -1870,7 +2165,11 @@ class LiveView(Gtk.Box):
         start = self.buf.get_char_count()
         self.format_plain(line,code,fence)
         key = line_key(line)
-        runs = self.session.ansi.get(key) if not code and not fence else None
+        shade = None if code or fence else diff_shade(self.session.bg_colors.get(key))
+        if shade:
+            self.buf.apply_tag_by_name(shade+'_line',self.buf.get_iter_at_offset(start),self.buf.get_end_iter())
+        # Code is written as it is, so the CLI's own syntax colors still line up.
+        runs = self.session.ansi.get(key) if not fence else None
         if runs:
             # Offsets refer to terminal text. Never apply them to a line
             # whose Markdown delimiters have been replaced by GTK styling.
@@ -1895,13 +2194,18 @@ class LiveView(Gtk.Box):
             self.write(line.strip().strip('─━ '),'meta')
             return
         if not code and _ART.search(line):
-            self.write(line,'grid')
+            self.write(line,'grid' if re.search(r'\w',line) else 'art')
             return
         if fence:
-            self.write(line.strip()[3:].strip().upper(),'muted')
+            # The opening fence names the language; the closing one is a sliver of space.
+            if code:
+                self.write(line.strip().strip('`~').strip().upper() or 'CODE','fence')
+            else:
+                self.write(' ','gap')
             return
         if code or line.lstrip().startswith(('! ','$ ','▶ ','Bash(')):
-            self.write(line,'code')
+            # A space of padding inside the band; a blank line keeps its band too.
+            self.write(' '+line if code else line,'code')
             return
         if line.lstrip().startswith('⎿'):
             self.write(line,'muted')
@@ -2040,6 +2344,76 @@ class LiveView(Gtk.Box):
                 GLib.idle_add(self.loaded,path,pix)
             _DECODER.submit(decode)
         return True
+
+    def seen_display(self,item):
+        """An image the agent looked at, as something to open in the sheet:
+        a reply sent with it open is about that image."""
+        shown = self.seen_shown.get(item['path'])
+        if shown is None:
+            if len(self.seen_shown)>=60:
+                self.seen_shown.pop(next(iter(self.seen_shown)))
+            what = item.get('source') or item['title']
+            shown = self.seen_shown[item['path']] = {
+                'kind':'path','type':'image','path':item['path'],'folder':str(Path(item['path']).parent),
+                'title':item['title'],'message':f'{self.brand.name} looked at this','at':item['at'],
+                'seen':True,'looked':True,'about':f'(About the image you looked at: {what})'}
+        return shown
+
+    def seen_line(self,numbers):
+        """Small pictures of what the agent looked at, muted like the CLI's
+        own tool output. A click opens one in the sheet."""
+        items = [self.session.seen[n] for n in map(int,numbers.split(',')) if n<len(self.session.seen)]
+        self.write('  ⎿  ','muted')
+        for item in items[:6]:
+            anchor = self.buf.create_child_anchor(self.buf.get_end_iter())
+            what = item.get('source') or item['title']
+            button = Gtk.Button(has_frame=False,focusable=False,focus_on_click=False,valign=Gtk.Align.CENTER,
+                                tooltip_text=f'{self.brand.name} looked at {what}  ·  Click to open')
+            button.add_css_class('seen-thumb')
+            button.set_overflow(Gtk.Overflow.HIDDEN)
+            picture = Gtk.Picture(can_shrink=True,content_fit=Gtk.ContentFit.COVER,alternative_text=item['title'])
+            picture.set_size_request(56,THUMB)
+            button.set_child(picture)
+            button.connect('clicked',lambda _b,item=item: self.show_display(self.seen_display(item)))
+            self.output.add_child_at_anchor(button,anchor)
+            self.thumb(picture,item['path'])
+            self.write(' ')
+        if len(items)>6:
+            self.write(f'+{len(items)-6} ','muted')
+        names = list(dict.fromkeys(i['title'] for i in items))
+        self.write(' '+(names[0] if len(names)==1 else f'{len(items)} images'),'muted')
+
+    def thumb(self,picture,path):
+        if path in self.thumbs:
+            self.set_thumb(picture,self.thumbs[path])
+            return
+        waiting = self.thumbs_waiting.setdefault(path,[])
+        waiting.append(picture)
+        if len(waiting)>1:
+            return
+        def decode():
+            try:
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(path,-1,THUMB*2,True)
+            except GLib.Error:
+                pix = None
+            GLib.idle_add(self.thumb_loaded,path,pix)
+        _DECODER.submit(decode)
+
+    def thumb_loaded(self,path,pix):
+        texture = Gdk.Texture.new_for_pixbuf(pix) if pix else None
+        if len(self.thumbs)>=60:
+            self.thumbs.pop(next(iter(self.thumbs)))
+        self.thumbs[path] = texture
+        for picture in self.thumbs_waiting.pop(path,[]):
+            self.set_thumb(picture,texture)
+        return False
+
+    def set_thumb(self,picture,texture):
+        if texture is None:
+            picture.set_alternative_text('Preview unavailable')
+            return
+        picture.set_paintable(texture)
+        picture.set_size_request(max(28,min(THUMB*12//5,round(THUMB*texture.get_width()/texture.get_height()))),THUMB)
 
     def loaded(self,path,pix):
         widgets = self.pending.pop(path,[])

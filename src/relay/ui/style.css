@@ -116,9 +116,6 @@ textview text { background: #212121; color: #e0e0e0; }
   .palette,.panel { animation: rise 175ms ease-out; }
 }
 
-.project-id { background: rgba(12,12,12,.88); border-radius: 14px; }
-.project-id .name { font-weight: 800; color: white; letter-spacing: -1px; }
-.project-id .location { font-size: 18px; color: #bcbcbc; }
 .action-text { font-family: monospace; font-size: 14px; }
 .reader {
   margin: 14px 24px 24px;
@@ -406,6 +403,7 @@ button.slash-item.selected { background-color: rgba(255,255,255,.12); border-col
 }
 .approval.neutral .approval-question { color: #dce4ff; }
 .approval button.choice .check { min-width: 18px; font-family: monospace; font-weight: 700; color: #a5dccc; }
+.approval .answer-field { background: rgba(0,0,0,.18); border: 1px solid rgba(134,186,255,.55); border-radius: 8px; padding: 8px 10px; }
 .form-tabs { font-family: sans-serif; font-size: 11px; color: rgba(210,214,224,.78); padding: 2px 4px; }
 
 /* Unified harness usage dashboard. */
@@ -546,6 +544,10 @@ menubutton.relay-calls.fresh > button {
 button.display-row { padding: 5px 6px; border-radius: 8px; }
 button.display-row:hover { background-color: alpha(#ffffff, 0.07); }
 button.display-row.unseen label { font-weight: 600; }
+/* What an agent looked at, small and quiet under the row where it looked. */
+button.seen-thumb { padding: 0; min-width: 0; min-height: 0; margin: 3px 0; border-radius: 6px;
+                    border: 1px solid alpha(#ffffff, 0.12); opacity: 0.72; transition: opacity 120ms ease-out; }
+button.seen-thumb:hover { opacity: 1; border-color: alpha(#ffffff, 0.3); }
 .dim-meta { font-size: 11px; color: alpha(#dde0e6, 0.5); }
 
 /* Links: which agents may view or use a terminal. Quiet until used. */
@@ -656,8 +658,14 @@ button.display-close:hover { background-color: alpha(#ffffff, .08); color: #ffff
 .console.live { padding: 0; }
 .console-target { font-size: 11.5px; color: alpha(#dde0e6, .62); padding: 0 12px 2px; }
 .console-target image { opacity: .7; }
-.layout-switch { margin-right: 6px; }
-.layout-switch button { padding: 3px 7px; min-height: 0; min-width: 0; background: none; box-shadow: none; border: none; }
+/* One control in three parts: a hairline outline, with dividers between them. */
+.layout-switch { margin-right: 6px; border: 1px solid rgba(255,255,255,.13); border-radius: 8px; }
+.layout-switch button { padding: 3px 8px; min-height: 0; min-width: 0; background: none; box-shadow: none;
+                        border: none; border-radius: 0; }
+.layout-switch button:not(:last-child) { border-right: 1px solid rgba(255,255,255,.10); }
+.layout-switch button:first-child { border-radius: 7px 0 0 7px; }
+.layout-switch button:last-child { border-radius: 0 7px 7px 0; }
+.layout-switch button:hover:not(:checked) { background-color: rgba(255,255,255,.06); }
 .layout-switch button image { opacity: .7; }
 .layout-switch button:checked image { opacity: 1; }
 .tab-head .tab-name { font-weight: 600; color: #eef1f5; }
@@ -677,3 +685,29 @@ button.tile-off:hover { background-color: alpha(#ffffff, .08); color: #ffffff; }
 .term-column > .tab-head { margin: 3px 9px 0; }
 .tab-head image.signature { opacity: .8; }
 .tile .term-column > .tab-head { margin: 8px 14px 0; }
+/* Handoffs: work no chat is carrying shows amber, like anything that needs you. */
+.relay-calls .waiting { color: #e9b65f; }
+.relay-calls .waiting image { opacity: 1; }
+.track-warn { color: #e9b65f; font-weight: 700; font-size: 12px; min-width: 10px; }
+.track-row .dim-meta { font-size: 11px; }
+/* Close to a usage limit: the chip says so, with one soft pulse to catch the eye. */
+.relay-calls .near label { font-weight: 600; }
+.relay-calls .near-pop { animation: near-pop 0.8s ease-in-out 3; border-radius: 6px; }
+@keyframes near-pop {
+  0%, 100% { background-color: transparent; }
+  50% { background-color: alpha(#e9b65f, 0.28); }
+}
+.limit-row .link-name { color: #e9b65f; }
+
+/* This project's totals above the limits, and the Project page. */
+.usage-tile {
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: rgba(255,255,255,.04);
+  border: 1px solid rgba(255,255,255,.08);
+}
+.usage-big { font-size: 19px; font-weight: 700; color: #f2f3f6; font-feature-settings: "tnum"; }
+.insight-page { padding: 2px 4px 8px; }
+.insight-head { font-size: 10px; font-weight: 700; letter-spacing: 1.4px; color: #b2b2b2; margin-top: 6px; }
+.insight-row { padding: 2px 0; }
+.usage-track.neutral progress { background: rgba(255,255,255,.42); }

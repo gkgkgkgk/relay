@@ -51,10 +51,6 @@ Like a security-camera wall, with one keyboard: a project's tabs on screen toget
 
 ## Building
 
-Nothing yet: the next item is agreed in Shaping first.
-
-## Shaping
-
 ### Handoffs and catch-up
 
 Abandon a chat without losing anything, and start a new one, in any harness, already up to date.
@@ -66,11 +62,23 @@ Researched: [tstack's catch-up](https://github.com/t3dotgg/tstack/tree/main/skil
 - From the community skills: chain each handoff to the one before it, and keep what's confirmed apart from guesses, so a guess doesn't arrive as a fact.
 - Not taken: skill files. They only reach Claude Code, depend on the model remembering to write, and leave files in the repo. Relay already reads all three harnesses' transcripts and speaks to all three over MCP, so it's the right place.
 
-Proposed: one living handoff per project, kept privately in Relay's state.
-- **Facts, with no model calls:** the commit it was written at, files touched and commands run per chat (from transcripts), open terminals and servers, limit warnings.
-- **The agent's note:** written with a new `handoff` tool at checkpoints, such as a finished task, a limit warning, or when you wrap up. It uses the 15-second shape and keeps Confirmed apart from Not verified. Each note links to the previous one, which later gives **Agents talking to each other** its timeline.
-- **Catch up:** a new chat learns in one line that a handoff exists, and spends nothing until you ask. Saying "catch up", or one key, makes it read the handoff, check `git log` since its commit, drop what's already done, and give the 15-second summary before doing anything.
-- **Wrap up:** one key asks the agent for its note, then archives the chat. Automatic archiving keeps its 14 days, and its snapshot becomes the handoff instead of excerpts.
+Each chat carries its own line of work. The chip shows that work or, in a fresh chat, the newest available handoff, with Catch up here on Enter. Up to three other handoffs show below it; more fold under **Other handoffs**. Only the suggested handoff lights the chip.
+
+Second round of research, on keeping handoffs small, cheap to keep up to date, and holding reasoning as well as changes:
+- [ACE](https://arxiv.org/abs/2510.04618) and [Factory](https://factory.ai/news/evaluating-compression): rewriting one summary loses detail over time; merging small itemized updates holds up. Factory also found summaries track touched files poorly, so facts come from git.
+- [JetBrains](https://blog.jetbrains.com/research/2025/12/efficient-context-management/): plain mechanical trimming matches model summaries at half the cost, so compression needs no model. [Manus](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus): keep it restorable, and keep updates rare and cheap.
+- [Letta](https://docs.letta.com/advanced/memory-management): hard limits the agent can see. [Cline](https://docs.cline.bot/best-practices/memory-bank) and decision records ([O'Reilly](https://oreilly.com/radar/coding-agents-love-decision-records/), [Copes](https://flaviocopes.com/project-decisions/)): keep decisions with their why and the options rejected, or a new agent proposes them again.
+- [Graphiti](https://mintlify.com/getzep/graphiti/concepts/temporal-model) and [Mem0](https://zby.github.io/commonplace/agent-memory-systems/reviews/mem0/): never delete, invalidate; and only explicit operations change entries. [Copilot memory](https://docs.github.com/en/copilot/concepts/agents/copilot-memory): cite the code and check it before trusting a memory. [Beads](https://github.com/steveyegge/beads): fold old closed work. [Generative Agents](https://arxiv.org/pdf/2304.03442): pick by recency, importance and relevance within a budget.
+- PreCompact hook tools ([issue 43733](https://github.com/anthropics/claude-code/issues/43733)): asking the agent to remember to save state fails; the harness has to trigger it.
+
+So the handoff is a typed ledger: asks, decisions (why, rejected), findings (with detail kept aside), ideas ruled out, tasks and questions, plus a status and next step that replace themselves. Agents send only what's new and close entries by number; caps per kind make them merge rather than pile up. Nothing is deleted. The view an agent reads is built by Relay within about 800 tokens: open entries first, pinned ones always, newest first, the rest counted and one call away by kind, number or search across the project. Entries record time, commit, chat and the files they're about, so changes since are flagged. At 95% of a 5-hour or weekly limit the chip offers to hand off, once a window.
+- **Facts, with no model calls:** commits and changed files since the work started, from git; commands Claude Code ran, from its transcript (Codex now runs commands as code, so its log can't be read reliably); the limit a chat stopped at.
+- **Catch up:** a new chat spends nothing until you ask. Then it reads the view, checks git since, marks done what's done, and gives the 15-second summary before doing anything. One path everywhere: the chip, typing "catch up", and Chats all use the handoff when there is one. An agent without Relay's tools gets the view in the message; only chats that never kept a handoff fall back to message excerpts.
+- **Rejoining:** a chat finds its own work again when it's resumed, after a restart too. A new Antigravity chat has no ID until its first message, so Relay looks it up then from Antigravity's own record of the folder's newest conversation, and only when no other Antigravity runs in that folder.
+- **History:** every line of work stays browsable in the sheet, with closed entries and which chat wrote what: an audit trail of what was discussed, decided and not built.
+- Left: archiving a chat could also mark its track loose, and the 14-day recovery snapshot could include its handoff. Watch how often agents write unprompted and whether they pick the right kinds; the tool description is where to tune it. Limit readings for Claude Code come from its cached utilization, which can lag; the on-screen warning covers the gap.
+
+## Shaping
 
 ### Agents talking to each other
 
