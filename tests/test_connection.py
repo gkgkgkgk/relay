@@ -297,9 +297,9 @@ class Settings(unittest.TestCase):
             prefs.set('animate',False)
             prefs.set('animate',False)
             self.assertEqual((prefs.read_size,heard),(26,['read_size','animate']))
-            self.assertEqual(Prefs(path).values,{'read_size':26,'read_family':1,'animate':False})
+            self.assertEqual(Prefs(path).values,{'read_size':26,'read_family':1,'animate':False,'layouts':{}})
             path.write_text('{"read_size": "big", "read_family": 9}')
-            self.assertEqual(Prefs(path).values,{'read_size':15,'read_family':2,'animate':True})
+            self.assertEqual(Prefs(path).values,{'read_size':15,'read_family':2,'animate':True,'layouts':{}})
 
 
 class OpenTab(unittest.TestCase):
@@ -522,42 +522,84 @@ class SetAside(Links):
         self.assertEqual(got[0]['output'],'output')
 
 
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
+
+
 class Show(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir='/tmp')
         root = Path(self.tmp.name)
         (root/'project').mkdir()
-        (root/'project'/'chart.png').write_bytes(b'png')
+        (root/'project'/'chart.svg').write_text(SVG)
         (root/'project'/'app.py').write_text('a\nb\nc\n')
         self.shown = []
         window = NS(path=root/'project',shown=lambda s,item: self.shown.append(item) or True)
-        self.session = NS(window=window,cwd=root/'project')
+        self.session = NS(window=window,cwd=root/'project',key='k1',display_process=None)
         self.conn = connection.Connection.__new__(connection.Connection)
+        self.conn.app = NS(runtime=NS(name=str(root/'runtime')))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def test_each_kind(self):
-        self.conn.show(self.session,{'title':'Plan','markdown':'# Plan'})
-        self.conn.show(self.session,{'title':'Change','diff':'--- a\n+++ b\n'})
-        reply = self.conn.show(self.session,{'title':'Chart','path':'chart.png'})
-        self.conn.show(self.session,{'title':'Code','path':'app.py','lines':'2-3'})
+        self.conn.show(self.session,{'message':'Look.','title':'Plan','markdown':'# Plan'})
+        self.conn.show(self.session,{'message':'Look.','title':'Change','diff':'--- a\n+++ b\n'})
+        reply = self.conn.show(self.session,{'message':'Look.','title':'Chart','path':'chart.svg'})
+        self.conn.show(self.session,{'message':'Look.','title':'Code','path':'app.py','lines':'2-3'})
         self.assertEqual([i['kind'] for i in self.shown],['markdown','diff','path','path'])
-        self.assertEqual(self.shown[2]['path'],str(self.session.cwd/'chart.png'))
+        self.assertEqual(self.shown[2]['path'],str(self.session.cwd/'chart.svg'))
         self.assertEqual(self.shown[3]['lines'],(2,3))
         self.assertEqual((reply['shown'],reply['opened']),(True,True))
 
     def test_refusals(self):
         outside = Path.home()/'.relay-show-test-does-not-exist'
-        for args in ({'title':'x'},{'title':'x','markdown':'a','diff':'b'},{'title':' ','markdown':'a'},
-                     {'title':'x','path':'missing.txt'},{'title':'x','path':str(outside)},
-                     {'title':'x','path':'/etc/hostname'},{'title':'x','path':'app.py','lines':'a-b'},
-                     {'title':'x','markdown':7}):
+        for args in ({'title':'x','markdown':'a'},{'message':'Look.','title':'x'},{'message':'Look.','title':'x','markdown':'a','diff':'b'},{'message':' ','markdown':'a'},
+                     {'message':'Look.','title':'x','path':'missing.txt'},{'message':'Look.','title':'x','path':str(outside)},
+                     {'message':'Look.','title':'x','path':'/etc/hostname'},{'message':'Look.','title':'x','path':'app.py','lines':'a-b'},
+                     {'message':'Look.','title':'x','markdown':7}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 self.conn.show(self.session,args)
         self.assertEqual(self.shown,[])
 
     def test_temporary_files_can_be_shown(self):
-        with tempfile.NamedTemporaryFile(suffix='.png',dir='/tmp') as f:
-            self.conn.show(self.session,{'title':'Shot','path':f.name})
+        with tempfile.NamedTemporaryFile('w',suffix='.svg',dir='/tmp') as f:
+            f.write(SVG)
+            f.flush()
+            self.conn.show(self.session,{'message':'Look.','title':'Shot','path':f.name})
         self.assertEqual(self.shown[0]['path'],str(Path(f.name).resolve()))
+
+    def test_broken_images_and_html_are_refused_with_a_reason(self):
+        root = Path(self.session.cwd)
+        (root/'broken.svg').write_text(SVG.replace('<rect','<text>a &le; b</text><rect'))
+        (root/'page.html').write_text('<p>hi</p>')
+        with self.assertRaisesRegex(ValueError,"can't draw broken.svg.*le"):
+            self.conn.show(self.session,{'message':'Look.','path':'broken.svg'})
+        with self.assertRaisesRegex(ValueError,'HTML'):
+            self.conn.show(self.session,{'message':'Look.','path':'page.html'})
+        self.assertEqual(self.shown,[])
+
+    def test_message_title_and_type(self):
+        self.conn.show(self.session,{'message':'Here is the chart you asked for.','path':'chart.svg'})
+        self.conn.show(self.session,{'message':'Here.','title':'Page','path':'app.py'})
+        self.assertEqual([(i['title'],i['type']) for i in self.shown],
+                         [('Here is the chart you asked for.','image'),('Page','code')])
+        self.assertEqual(self.conn.whoami(NS(window=NS(name='p',path=Path('/x')),title='t',tab_id=1,brand=None,key='k1'),{})
+                         ['scratch_folder'],str(Path(self.tmp.name)/'runtime'/'shown'/'k1'))
+
+    def test_the_chat_takes_what_it_showed_with_it(self):
+        scratch = self.conn.scratch(self.session)
+        (scratch/'chart.png').write_bytes(b'png')
+        agent = subprocess.Popen(['sleep','30'])
+        start = Path(f'/proc/{agent.pid}/stat').read_text().rsplit(')',1)[1].split()[19]
+        ended = []
+        self.session.window.display_ended = ended.append
+        self.session.displays = [{'title':'x'}]
+        self.session.display_process = (agent.pid,start)
+        self.conn.sessions = lambda: [self.session]
+        with patch.object(connection.GLib,'idle_add',lambda f,*a: f(*a)):
+            self.conn.end_chats()
+            self.assertEqual(len(self.session.displays),1)
+            agent.kill()
+            agent.wait()
+            self.conn.end_chats()
+        self.assertEqual((self.session.displays,list(scratch.iterdir()),ended),([],[],[self.session]))

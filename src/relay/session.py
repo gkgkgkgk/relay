@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import threading
 import time
@@ -46,6 +47,7 @@ class Session:
         self.opened_by = None       # the agent tab that asked Relay to open this one
         self.opened_tabs = []       # when this tab's agent opened others
         self.displays = []          # what this tab's agent showed the user, oldest first
+        self.display_process = None # the agent process that showed them: the chat
         self.alias = title
         self.chat = chat
         self.cwd = cwd or window.path
@@ -317,7 +319,8 @@ class Session:
 
     def viewed(self):
         w = self.window
-        return w.active is self and w.is_active() and w.get_visible()
+        on_screen = w.active is self or w.wall.tile(self) is not None
+        return on_screen and w.is_active() and w.get_visible()
 
     def finished(self):
         # Debounced: a working hint can blink off between redraws.
@@ -427,6 +430,10 @@ class Session:
         return self.cwd
 
     def cleanup(self):
+        # What this chat showed goes with it.
+        runtime = getattr(getattr(getattr(self,'window',None),'app',None),'runtime',None)
+        if runtime is not None:
+            shutil.rmtree(Path(runtime.name)/'shown'/self.key,ignore_errors=True)
         if self.settle is not None:
             GLib.source_remove(self.settle)
             self.settle = None

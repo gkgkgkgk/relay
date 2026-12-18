@@ -23,14 +23,14 @@ def mark(brand,size='small'):
     return m
 
 
-def level_switch(conn,link):
+def level_switch(conn,link,focusable=True):
     """Off · View · Run, as one linked group."""
     group = box(spacing=0,valign=Gtk.Align.CENTER)
     group.add_css_class('linked')
     group.add_css_class('link-switch')
     first = None
     for level,name in LEVEL_NAMES.items():
-        b = Gtk.ToggleButton(label=name,active=link.level==level)
+        b = Gtk.ToggleButton(label=name,active=link.level==level,focusable=focusable)
         b.set_tooltip_text(f'{agent_name(link)} {LEVEL_HELP[level]}')
         if first is None:
             first = b
@@ -49,7 +49,7 @@ def agent_name(link):
     return brand.name if brand else 'The agent'
 
 
-def link_row(conn,link,here,popover=None):
+def link_row(conn,link,here,popover=None,focusable=True):
     """One link seen from one end: the other tab, the switch, and a way there."""
     other = link.term if here is link.agent else link.agent
     row = box(spacing=8)
@@ -60,14 +60,12 @@ def link_row(conn,link,here,popover=None):
         row.append(Gtk.Image(file=str(ICONS/'terminal.svg')))
     else:
         row.append(mark(other.brand,'medium'))
-    names = box(True,hexpand=True,valign=Gtk.Align.CENTER)
-    names.append(label(other.title,'link-name',width_chars=12,max_width_chars=26))
-    names.append(label(LEVEL_HELP[link.level] if other is link.agent else
-                       {'off':'Off','view':'Can read it','run':'Can read it and type into it'}[link.level],
-                       'small'))
-    row.append(names)
-    row.append(level_switch(conn,link))
-    go = Gtk.Button(has_frame=False,valign=Gtk.Align.CENTER,
+    what = (LEVEL_HELP[link.level] if other is link.agent else
+            {'off':'Off','view':'Can read it','run':'Can read it and type into it'}[link.level])
+    row.append(label(other.title,'link-name',hexpand=True,valign=Gtk.Align.CENTER,width_chars=12,
+                     max_width_chars=26,tooltip_text=f'{other.title} · {what}'))
+    row.append(level_switch(conn,link,focusable))
+    go = Gtk.Button(has_frame=False,valign=Gtk.Align.CENTER,focusable=focusable,
                     tooltip_text=f'Go to {other.title}')
     go.set_child(Gtk.Label(label='→'))
     go.add_css_class('link-go')

@@ -95,7 +95,7 @@ Each CLI shows the server in its `/mcp` page, and its own permission rules decid
 - **whoami**: the agent's tab, harness and project.
 - **list_tabs**: the project's tabs, with each one's id, the agent's state (working, waiting, needs approval), plain terminals, and which agent opened a tab.
 - **open_tab**: opens a terminal, or a new Claude Code, Codex or Antigravity chat, in the project. It types a command at the terminal's prompt, or puts a prompt in the chat's message box, and **nothing runs or sends until you press Enter there**. Relay doesn't switch to the new tab, so a keypress meant for the chat you're in can't send it. The tab gets an unread dot, and a notice names the agent that opened it. With **run**, a terminal command runs straight away, but only after Relay asks you. A command must be one line. The folder must be inside the project. Each agent can open five tabs in two minutes.
-- **show**: shows you something beside the chat: Markdown, such as a plan or a table, with local images; a diff; an image or chart; some lines of a code file, numbered; or an HTML page, which opens in your browser with one click.
+- **show**: shows you something, with a line about it, over the chat: Markdown, such as a plan or a table, with local images; a diff; an image or chart; or some lines of a code file, numbered. Not HTML pages, which belong in your browser. An image that won't draw, such as an SVG that isn't valid XML, goes back to the agent to fix.
 - **read_tab**: the latest output of a terminal, and what's running in it.
 - **send_to_tab**: types a line into a terminal and presses a key, such as Enter, or Ctrl C to stop a server. It replies with the output once it settles.
 
@@ -103,7 +103,18 @@ Ask an agent, for example, "run the tests in a new terminal", "start the dev ser
 
 ### Shown to you
 
-When an agent shows you something, it opens in the reader over the chat, but only if you're looking at that chat and your message box is empty. Esc closes it. Otherwise nothing interrupts you: a notice says there's something to see, and the agent's Relay chip counts it, highlighted until you've seen it. A chat in another tab gets an unread dot. Click the chip to reopen anything shown in that chat, newest first. Files must be in the project or a temporary folder.
+When an agent shows you something, it rises in a sheet from the message box, with a line from the agent on top, such as "Here is the bar chart you asked for." The conversation above stays in view, and the message box keeps your keys, so you can keep typing your reply. **Page Up** and **Page Down** scroll the sheet. **Esc**, or a click on the darkened chat, closes it. Esc never reaches the CLI while a sheet is open. Something shown in another tab marks it unread and opens when you go there.
+
+What an agent shows lasts as long as its chat. Agents save things made only to show, such as charts and screenshots, in the chat's own temporary folder (`$RELAY_SCRATCH`). When the agent stops or the tab closes, Relay empties that folder and the chat's list. Ask the agent to keep something and it saves it in the project instead. Relay never deletes files it didn't make. Files must be in the project, the chat's folder or a temporary folder.
+
+The agent's Relay chip, at the top right of the chat, has three parts: Relay's mark with the number of calls, a terminal with the number of terminals the agent may use, and a screen with the number of things shown. A green dot means something new. **Ctrl Shift S** opens it, as does clicking it; clicking a part opens its tab.
+
+- **Tab** and **Shift Tab** cycle through Shown, Terminals and Calls.
+- **↑ ↓** move between rows.
+- **Enter** opens what was shown, or unfolds a call's answer. On a terminal, it opens the terminal's choices below it: Off, View, Run, and Go to it. **↑ ↓** and **Enter** pick one, and **Esc** steps back.
+- **Esc** closes it, back to the message box. So does **Ctrl Shift S** again.
+
+While it's open, no key reaches the CLI.
 
 ### Shared terminals
 
@@ -158,6 +169,26 @@ Relay uses translucent surfaces with GTK backdrop blur where supported. Project 
 The sidebar replaces the top tab strip when open. Double-click empty space in the session list or tab strip to start a shell in the current project. Middle-click a session in either place to request closing it. Click the colored Relay icon beside the window title or any sidebar project to change its color. Relay saves your color locally. If another open project already uses it, Relay picks a temporary accent and keeps your preference for a future launch. Ctrl Shift T and Ctrl Shift W also work.
 
 Relay briefly shows project names and parent paths when it sees Alt Tab or loses focus with Alt held. Holding Alt alone and using Alt with arrow keys leave the terminal unobstructed. Releasing Alt or returning focus clears them, with a timeout in case the desktop intercepts the release. This helps live Alt Tab thumbnails. Switchers can use cached images or icons, and Relay cannot see Alt presses in other apps.
+
+## The wall: several tabs at once
+
+The three icons at the top right show the project's tabs **One** at a time, **Two** side by side, or in a **Grid** of up to four. Each project remembers its layout.
+
+Usually two side by side is best, such as an agent beside the server it runs. Use the grid to watch several agents at once. Each tile stays large enough to read.
+
+The tiles are your tabs; there's nothing to set up. One tile is focused, with an outline in the project's colour, and there's one message box at the bottom. It types into the focused tile, and the line above it says where: "To tests", or "Typing in dev server" for a terminal. The other tiles keep running and show their state. A tile that needs you gets an amber outline.
+
+**Ctrl Shift G** opens Arrange. A bar shows the keys and the tiles get dashed edges. Arrange uses plain keys, so nothing clashes with your desktop's shortcuts, and no key reaches a CLI. **Enter** or **Esc** goes back to typing.
+
+| To | Arrange (Ctrl Shift G) | Mouse |
+| --- | --- | --- |
+| Change the layout | **Tab** steps One, Two, Grid | The icons at the top right |
+| Move between tiles | Arrows. Outside Arrange, **Ctrl Tab** steps through the tiles | Click a tile |
+| Show another tab | **1–9**, or **Ctrl 1–9** any time: it goes into the focused tile, or a free one in the grid | Click it in the sidebar, or drag it onto a tile |
+| Swap or reorder | **Shift** arrows move the focused tile that way | Drag a tile by its title onto another |
+| Take a tile off | **Delete**. The tab stays open; taking one off Two leaves One | The ✕ on its title |
+
+Tiles stay where you put them, across layouts too. The sidebar marks the tabs on the wall. An agent's sheet and Relay chip belong to its own tile.
 
 ## Ctrl Enter
 

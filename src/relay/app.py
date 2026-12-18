@@ -25,7 +25,7 @@ from relay.agents import actions, approvals, parsing
 from relay.agents.activity import ATTENTION, VOICE_KEYS, foreground, infer, voice_controls
 from relay.data import archive, chats, usage
 from relay.session import Session
-from relay.ui import attachments, fx, live_view
+from relay.ui import attachments, fx, live_view, wall
 from relay.ui.preview import content, document
 from relay.ui.widgets import box, brand_mark, button, clear, color, label
 
@@ -41,6 +41,8 @@ KEYS = {
     'r': ('Rename tab', 'rename'), 'c': ('Copy', 'copy'), 'v': ('Paste', 'paste'),
     'f': ('Find in terminal','find'), 'h': ('Keyboard shortcuts', 'help'),
     'e': ('Settings','settings'),
+    'g': ('Arrange the wall: layout, focus and order','arrange_wall'),
+    's': ('Shown to you and shared terminals','relay_chip'),
 }
 
 
@@ -99,6 +101,9 @@ class Project(Gtk.ApplicationWindow):
         self.alerts.set_child(bell)
         self.alerts.add_css_class('bell')
         header.pack_end(self.alerts)
+        # One · Two · Grid: the project's tabs on screen together.
+        self.wall = wall.Wall(self,app.layout_for(path))
+        header.pack_end(self.wall.switch())
         history_button = button('Chats · resume or hand off  Ctrl Shift L', self.history, 'chats')
         header.pack_start(history_button)
         body = box()
@@ -190,6 +195,8 @@ class Project(Gtk.ApplicationWindow):
             }}
             {scope} .side, {scope} .strip {{border-color: alpha(mix({c},white,.5),.15);}}
             {scope} .edge {{background-image: linear-gradient(90deg, alpha({c},.94), alpha({c},.35) 23%, transparent 65%);}}
+            {scope} .tile.focused {{border-color: alpha(mix({c},white,.3),.85); box-shadow: 0 0 0 1px alpha({c},.55);}}
+            {scope} .layout-switch button:checked {{background-color: alpha({c},.28); color: white;}}
             {scope} button.plus:hover {{box-shadow: 0 0 14px alpha({c},.55), inset 0 0 0 1px alpha({c},.7); color: white;}}
             {scope} list row:selected {{
                 background-color: alpha(mix({c},white,.32),.09); border-color: alpha({c},.18);
@@ -302,7 +309,26 @@ class Project(Gtk.ApplicationWindow):
             self.app.clear_ids()
         if (self.reader or self.action_list or self.switch_results) and self.panel_shortcut(key,mods):
             return True
+        if self.wall.arranging:
+            # Arranging the wall has the keys; none reach a CLI.
+            return self.wall.arrange_key(key,mods)
+        if (ctrl and self.wall.on() and k in ('Tab','ISO_Left_Tab')
+                and not mods & Gdk.ModifierType.ALT_MASK):
+            # On the wall, Ctrl Tab moves between the tiles on screen.
+            self.wall.cycle(-1 if shift or k=='ISO_Left_Tab' else 1)
+            return True
+        if self.composer is not None and self.composer.relay_button.get_active():
+            # The chip's menu has the keys while it's open; none reach the CLI.
+            if ctrl and shift and k in ('S','s'):
+                self.composer.relay_button.popdown()
+                return True
+            if key==Gdk.KEY_Escape:
+                return self.composer.relay_back()     # else the menu closes itself
+            return self.composer.relay_key(key,mods) or not ctrl
         if self.composer is not None and not (self.reader or self.action_list or self.switch_results):
+            if (key==Gdk.KEY_Escape and not mods & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.SHIFT_MASK
+                    |Gdk.ModifierType.ALT_MASK) and not self.active.direct and self.composer.close_display()):
+                return True     # Esc closes a display first; it never reaches the CLI.
             if ctrl and k in ('Tab','ISO_Left_Tab','Page_Up','Page_Down'):
                 delta = -1 if shift or k=='Page_Up' else 1
                 self.select(self.sessions[(self.sessions.index(self.active)+delta)%len(self.sessions)])
@@ -452,7 +478,9 @@ class Project(Gtk.ApplicationWindow):
                     and not self.composer.sending and not self.composer.voice.state and self.open_commands()):
                 return True
             if not ctrl and k in ('Page_Up','Page_Down'):
-                self.composer.page(k=='Page_Down')
+                # An open display scrolls first; the conversation behind it waits.
+                if not self.composer.page_display(k=='Page_Down'):
+                    self.composer.page(k=='Page_Down')
                 return True
             if self.composer.relay_button.get_active():
                 return False
@@ -594,14 +622,19 @@ class Project(Gtk.ApplicationWindow):
             if had_unread:
                 self.app.refresh()
             return
+        previous = self.active
         if self.active:
             self.active.mute_background()
         self.dismiss_layers()
         self.active = s
         s.unread = False
-        self.stack.set_visible_child(s.view)
-        s.view.add_css_class('pane-enter')
-        GLib.timeout_add(260,lambda: s.view.remove_css_class('pane-enter') or False)
+        if self.wall.layout!='one' and len(self.sessions)>1:
+            self.wall.focus(s,previous)
+        else:
+            self.wall.recent = [s]+[t for t in self.wall.recent if t is not s][:12]
+            self.stack.set_visible_child(s.view)
+            s.view.add_css_class('pane-enter')
+            GLib.timeout_add(260,lambda: s.view.remove_css_class('pane-enter') or False)
         if not self.is_active() or not self.get_visible():
             self.present()
         s.term.grab_focus()
@@ -612,6 +645,10 @@ class Project(Gtk.ApplicationWindow):
     def remove(self, s):
         if self.active is s:
             self.dismiss_layers()
+        walled = self.wall.on()
+        if walled:
+            self.dismiss_layers()
+            self.wall.teardown()     # every view back in the stack, then the wall again
         i = self.sessions.index(s)
         self.sessions.remove(s)
         s.term.get_settings().disconnect(s.dpi_handler)
@@ -632,6 +669,8 @@ class Project(Gtk.ApplicationWindow):
             self.active.term.grab_focus()
             if self.is_active():
                 self.active.resume_call()
+        if walled and self.sessions:
+            self.wall.build()
         self.app.refresh()
 
     def load_titles(self):
@@ -717,6 +756,7 @@ class Project(Gtk.ApplicationWindow):
     def session_row(self,s):
         b = button(f'{s.title} · {s.state}', lambda:s.window.select(s))
         b.add_css_class('session')
+        wall.drag_from(b,s)     # drag a tab onto a tile of the wall
         middle = Gtk.GestureClick(button=2)
         middle.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         middle.connect('released',lambda g,n,x,y:self.close_tab(s) if n==1 else None)
@@ -930,32 +970,43 @@ class Project(Gtk.ApplicationWindow):
         return False
 
     def shown(self,session,item):
-        """An agent showed something. Open it if the user is looking at that
-        chat and not typing; otherwise it waits in the agent's Relay chip."""
+        """An agent showed something. In a chat you're on it rises over the
+        conversation at once; elsewhere it opens when you go there."""
         item['seen'] = False
         session.displays.append(item)
         del session.displays[:-30]
-        here = self.active is session and self.get_visible()
-        composer = self.composer if self.composer and self.composer.session is session else None
-        # Without a chat view there's no chip to wait in, so a tab you're on shows it now.
-        looking = (here and self.can_ask() and not session.direct
-                   and (composer is None or not session.draft.get_char_count() and not composer.voice.state))
-        if looking:
-            self.open_display(session,item)
-        elif here:
+        tile = self.wall.tile(session)
+        live = self.composer if self.composer and self.composer.session is session else tile and tile.live
+        if live:
+            # Over the conversation only: the message box keeps the user's keys.
+            live.show_display(item)
+            return True
+        if self.active is session and self.get_visible():
+            # A tab without a chat view has no chip, so it shows in the reader.
+            if self.can_ask() and not session.direct:
+                self.open_display(session,item)
+                return True
             who = session.brand.name if session.brand else 'The agent'
-            self.notice(f'{who} has something to show you · Relay chip')
-        else:
-            session.unread = True
-            self.app.refresh()
-        if not looking and self.composer and self.composer.session is session:
+            self.notice(f'{who} has something to show you')
+            return False
+        session.unread = True
+        self.app.refresh()
+        return False
+
+    def display_ended(self,session):
+        """The chat that showed things ended: they go with it."""
+        if self.composer and self.composer.session is session:
+            self.composer.close_display()
             self.composer.render_relay(force=True)
-        return bool(looking)
+        return False
 
     def open_display(self,session,item):
-        item['seen'] = True
         if self.active is not session:
             self.select(session)
+        if self.composer and self.composer.session is session:
+            self.composer.show_display(item)
+            return
+        item['seen'] = True
         try:
             child = self.display_view(item)
         except (OSError,ValueError,GLib.Error,RecursionError,UnicodeError) as error:
@@ -975,19 +1026,6 @@ class Project(Gtk.ApplicationWindow):
             return preview.diff_view(item['text'])
         path = Path(item['path'])
         suffix = path.suffix.lower()
-        if suffix in ('.html','.htm'):
-            # Pages belong in the browser, where they really run.
-            card = box(True,spacing=12,valign=Gtk.Align.START)
-            card.append(label('An HTML page. It opens in your browser, where it runs as it will for real.','small',
-                              wrap=True,ellipsize=Pango.EllipsizeMode.NONE))
-            card.append(label(str(path),'link-command',selectable=True,wrap=True,
-                              ellipsize=Pango.EllipsizeMode.NONE))
-            def open_page():
-                Gtk.FileLauncher(file=Gio.File.new_for_path(str(path))).launch(self,None,None)
-            go = button('Open in browser',open_page,style='suggested-action')
-            go.set_halign(Gtk.Align.START)
-            card.append(go)
-            return card
         if suffix in preview.IMAGES or suffix in ('.md','.markdown','.diff','.patch'):
             return preview.content(path)
         return preview.code_view(path,*item.get('lines',(None,None)))
@@ -1093,11 +1131,20 @@ class Project(Gtk.ApplicationWindow):
                     b.add_css_class('current')
                 else:
                     b.remove_css_class('current')
+                # On the wall but not focused: on screen, so marked, more quietly.
+                if s is not self.active and self.wall.tile(s):
+                    b.add_css_class('on-wall')
+                else:
+                    b.remove_css_class('on-wall')
                 rows.append(wrap)
                 if card := self.approval_card(s,compact=True):
                     card.set_margin_start(14)
                     rows.append(card)
         self.arrange(self.tree,rows,('group','row'))
+        if self.wall.layout!='one' and not self.wall.on() and len(self.sessions)>1 and self.active:
+            self.dismiss_layers()
+            self.wall.build()
+        self.wall.sync()
         if self.composer and self.active.brand!=self.composer.brand:
             self.dismiss_compose()
         elif self.composer and (self.active.state=='approval' or self.active.direct):
@@ -1166,8 +1213,9 @@ class Project(Gtk.ApplicationWindow):
             GLib.idle_add(ready,groups)
         threading.Thread(target=load,daemon=True).start()
 
-    def visible_text(self):
-        t = self.active.term
+    def visible_text(self,session=None):
+        # Each chat on the wall reads its own tab's screen, not the focused one.
+        t = (session or self.active).term
         # The alternate screen uses its own row origin, independent of scrollback.
         return t.get_text_format(Vte.Format.TEXT) or ''
 
@@ -1630,6 +1678,7 @@ class Project(Gtk.ApplicationWindow):
 
     def terminate(self):
         self.dismiss_layers()
+        self.wall.teardown()
         for s in self.sessions.copy():
             s.term.get_settings().disconnect(s.dpi_handler)
             s.cleanup()
@@ -2042,6 +2091,13 @@ class Project(Gtk.ApplicationWindow):
         if (s and s in self.sessions and s.brand and not self.composer
                 and not self.reader and self.switch_results is None and self.action_list is None
                 and not self.action_request):
+            if self.wall.on():
+                # On the wall each agent's tile keeps its chat; focus makes it the window's.
+                tile = self.wall.tile(s)
+                if tile and tile.live:
+                    self.composer = tile.live
+                    self.composer.focus_input()
+                return False
             self.composer = live_view.LiveView(s,self,True)
             self.surface.add_overlay(self.composer)
             self.stack.set_opacity(0)
@@ -2049,6 +2105,11 @@ class Project(Gtk.ApplicationWindow):
         return False
 
     def dismiss_compose(self):
+        if self.wall.on() and self.wall.tile(self.composer.session):
+            # The tile keeps showing it; it just isn't the window's chat for now.
+            self.composer = None
+            self.active.term.grab_focus()
+            return
         self.composer.stop()
         self.surface.remove_overlay(self.composer)
         self.composer = None
@@ -2704,6 +2765,14 @@ class Project(Gtk.ApplicationWindow):
     def help(self):
         self.settings('shortcuts')
 
+    def arrange_wall(self):
+        self.wall.arrange()
+
+    def relay_chip(self):
+        """The agent's Relay chip: what it showed you and the terminals it may use."""
+        if self.composer is None or not self.composer.open_relay():
+            self.notice('Nothing shown or shared in this tab yet')
+
     def settings(self,page='appearance'):
         """Relay-wide settings: text, the agents' connection, and keyboard shortcuts."""
         d,panel,_ = self.popup('Relay settings',600)
@@ -2843,7 +2912,9 @@ class Project(Gtk.ApplicationWindow):
         line('↑  /  ↓','Cycle prompt history in chat')
         line('Ctrl Enter','Run selection or review draft in terminal')
         line('Ctrl Tab  /  Ctrl Shift Tab','Cycle terminals')
-        line('Ctrl 1–9','Jump to tab (9 for last)')
+        line('Ctrl 1–9','Jump to tab (9 for last) · on the wall, into the focused tile')
+        line('Ctrl Tab','On the wall: the next tile')
+        line('Arrange (Ctrl Shift G)','Arrows focus · Shift arrows move · Tab layout · 1–9 tab · Delete off · Enter done')
         line('Ctrl +  /  −  /  0','Text size in chats, zoom in terminals')
         line('Ctrl C','Copy selection or send Ctrl C to the agent')
         line('Ctrl Shift D','Start or stop local dictation')
@@ -2866,6 +2937,16 @@ class Relay(Gtk.Application):
         self.connection = None
         self.prefs = Prefs()
         self.prefs.listeners.append(self.prefs_changed)
+
+    def layout_for(self,path):
+        return self.prefs.layouts.get(str(path),'one')
+
+    def remember_layout(self,path,layout):
+        layouts = dict(self.prefs.layouts)
+        layouts[str(path)] = layout
+        if layout=='one':
+            layouts.pop(str(path))
+        self.prefs.set('layouts',layouts)
 
     def clear_ids(self):
         self.alt_held = False
@@ -2982,8 +3063,10 @@ class Relay(Gtk.Application):
                     w.drain_queue(s)
             if changed or self.polls%20==1:
                 w.load_titles()
-        if self.connection and self.connection.links:
-            self.connection.prune()     # An agent that stopped loses its links.
+        if self.connection:
+            if self.connection.links:
+                self.connection.prune()     # An agent that stopped loses its links.
+            self.connection.end_chats()     # ...and what it showed.
         if changed:
             self.refresh()
         return True

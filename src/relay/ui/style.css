@@ -579,6 +579,11 @@ menubutton.link-pill.fresh > button { background-color: #284035; border-color: #
   padding: 2px 9px;
   font-size: 11.5px;
 }
+.link-switch button { background-color: #2b2f36; color: alpha(#dde0e6, .6); box-shadow: none; }
+.link-switch button:hover { background-color: #343943; color: #eef1f5; }
+.link-switch button:checked { background-color: #4a5160; color: #ffffff; font-weight: 600; }
+.link-switch button:checked:last-child { background-color: #7a5128; }
+.link-switch button:focus-visible { outline: 2px solid #5aa386; outline-offset: -2px; }
 .link-go { min-height: 0; min-width: 0; padding: 2px 6px; }
 .link-marks { opacity: 0.8; margin-left: 2px; }
 .relay-calls image + label { margin-left: -2px; }
@@ -602,3 +607,68 @@ menubutton.link-pill.fresh > button { background-color: #284035; border-color: #
   background: alpha(#ffffff, 0.045);
 }
 .settings .dim-note { color: alpha(#dde0e6, 0.55); }
+
+/* Something an agent showed: a sheet rising from the message box. */
+scrolledwindow.behind-display { filter: blur(3px); }
+window.lowfx scrolledwindow.behind-display { filter: none; }
+.display-scrim { background-color: rgba(12,14,18,.62); }
+@media (prefers-reduced-motion: no-preference) {
+  .live scrolledwindow { transition: filter 160ms ease-out; }
+}
+.display-card { background-color: #22262d; border: 1px solid #3d4450; border-bottom: none;
+                border-radius: 14px 14px 0 0; padding: 14px 16px 10px; margin: 0 14px;
+                box-shadow: 0 -8px 30px rgba(0,0,0,.40); }
+.display-message { font-size: 15px; font-weight: 600; color: #eef1f5; }
+.display-title { font-size: 12px; color: alpha(#dde0e6, 0.55); }
+.display-hint { font-size: 11px; color: alpha(#dde0e6, 0.4); margin-top: 4px; }
+.display-card image { opacity: .9; }
+button.display-close { padding: 2px 8px; border-radius: 8px; color: alpha(#dde0e6, .6); }
+button.display-close:hover { background-color: alpha(#ffffff, .08); color: #ffffff; }
+/* The chip's popover: tabs with an icon and a count, rows the arrows move through. */
+.relay-segments button { padding: 3px 10px; min-height: 0; min-width: 0; background-color: #2b2f36;
+                         color: alpha(#dde0e6, .65); box-shadow: none; }
+.relay-segments button:checked { background-color: #474e5c; color: #ffffff; }
+.relay-segments button.cursor { box-shadow: inset 0 0 0 2px #5aa386; }
+.relay-page-title { font-size: 12px; font-weight: 600; color: alpha(#dde0e6, .7); }
+.relay-hint { font-size: 10.5px; color: alpha(#dde0e6, .38); margin: 2px 4px 0; }
+.unseen-dot { color: #6fd3a6; font-weight: bold; margin-left: -2px; }
+.relay-pop .cursor { background-color: alpha(#ffffff, .09); border-radius: 8px; }
+.relay-pop .link-row { padding: 4px 6px; }
+.relay-pop expander.relay-call { padding: 3px 6px; }
+.relay-choice { padding: 4px 6px 4px 24px; font-size: 12.5px; color: alpha(#dde0e6, .8); }
+.relay-choice .choice-tick { color: #6fd3a6; font-size: 9px; }
+
+/* The wall: tabs side by side, as cards on the same 8px rhythm as the
+   sidebar. The focused tile has the project's colour. */
+.wall { margin: 8px 8px 0 8px; }
+.tile {
+  border-radius: 15px;
+  border: 1px solid rgba(222,222,222,.13);
+  background-image: linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.015) 40%, rgba(255,255,255,.025));
+  box-shadow: inset 0 1px rgba(255,255,255,.035);
+}
+.tile.needs-you { border-color: #d9a441; box-shadow: 0 0 0 1px alpha(#d9a441, .45); }
+.tile-bar { padding: 10px 16px 8px; font-size: 12px; color: alpha(#dde0e6, .72);
+            border-bottom: 1px solid rgba(255,255,255,.06); }
+.tile-bar image { opacity: .7; }
+.tile vte-terminal { padding: 10px 16px; }
+.tile .live { padding: 8px 14px 10px; }
+/* The console: one input box under the wall, for the focused tile. */
+.console { margin: 8px 8px 8px; }
+.console.live { padding: 0; }
+.console-target { font-size: 11.5px; color: alpha(#dde0e6, .62); padding: 0 12px 2px; }
+.console-target image { opacity: .7; }
+.layout-switch { margin-right: 6px; }
+.layout-switch button { padding: 3px 7px; min-height: 0; min-width: 0; background: none; box-shadow: none; border: none; }
+.layout-switch button image { opacity: .7; }
+.layout-switch button:checked image { opacity: 1; }
+.live .tab-name { font-weight: 600; color: #eef1f5; }
+button.session.on-wall { background-color: alpha(#ffffff, .05); box-shadow: inset 2px 0 alpha(#ffffff, .35); }
+.tile.drop-here { border-color: alpha(#ffffff, .55); box-shadow: 0 0 0 2px alpha(#ffffff, .18); }
+button.tile-off { padding: 0 6px; min-height: 0; min-width: 0; border-radius: 7px; color: alpha(#dde0e6, .45); font-size: 11px; }
+button.tile-off:hover { background-color: alpha(#ffffff, .08); color: #ffffff; }
+/* Arrange: a hint bar of plain keys, and tiles that look movable. */
+.arrange-hint { margin: 0 24px 88px; padding: 9px 16px; border-radius: 12px; font-size: 12.5px;
+                background-color: rgba(28,31,37,.96); border: 1px solid rgba(255,255,255,.16);
+                box-shadow: 0 10px 30px rgba(0,0,0,.35); color: #eef1f5; }
+.tile.arranging { border-style: dashed; }

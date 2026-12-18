@@ -171,7 +171,9 @@ AGENT_NOTE = ('You are running inside Relay, a terminal app, and its MCP server 
               'send_to_tab types into one. Run servers, watchers and long builds the user may want to '
               'see or stop in a Relay terminal, with open_tab and run, rather than in the background. '
               'Relay asks the user before you first view or use a terminal; if they say no, do not '
-              'ask again unless they bring it up.')
+              'ask again unless they bring it up. To show the user a chart, diff, screenshot or plan, '
+              'use show; save files made only for that in $RELAY_SCRATCH, which lasts as long as the '
+              'chat, unless the user asks to keep them.')
 
 OPEN_KINDS = ('terminal','claude','codex','agy')
 OPEN_LIMIT = 5          # tabs one agent may open in OPEN_WINDOW seconds
@@ -189,17 +191,22 @@ OPEN_SCHEMA = {'type':'object','additionalProperties':False,'required':['kind'],
                                           'leaving it for the user. Relay asks the user first, and '
                                           'you can then read and use that terminal.'},
 }}
-SHOW_SCHEMA = {'type':'object','additionalProperties':False,'required':['title'],'properties':{
-    'title':{'type':'string','maxLength':80,'description':'What it is, in a few words.'},
+SHOW_SCHEMA = {'type':'object','additionalProperties':False,'required':['message'],'properties':{
+    'message':{'type':'string','maxLength':240,'description':'One line to the user, as you would say '
+               'it in chat, such as "Here is the bar chart you asked for."'},
+    'title':{'type':'string','maxLength':80,'description':'A short name for the list of things shown, '
+             'such as "Cold start by version". Defaults to the message.'},
     'markdown':{'type':'string','maxLength':100000,'description':'Markdown to show. It can embed '
                 'local images by relative path, such as ![before](shots/before.png).'},
     'diff':{'type':'string','maxLength':200000,'description':'A unified diff to show.'},
-    'path':{'type':'string','description':'A file to show: an image, Markdown, a diff, code or '
-            'text, or an HTML page (the user opens that in their browser). Relative to your folder.'},
+    'path':{'type':'string','description':'A file to show: an image (PNG, SVG and the like), '
+            'Markdown, a diff, or code or text. Not HTML. An SVG must be valid XML: write ≤ or '
+            '&#8804;, not &le;. Relative to your folder.'},
     'lines':{'type':'string','pattern':'^[0-9]+(-[0-9]+)?$',
              'description':'For a text or code file, the lines to show, such as 40-80.'},
 }}
 DISPLAY_KINDS = ('markdown','diff','path')
+IMAGE_SUFFIXES = {'.jpg','.jpeg','.png','.gif','.webp','.svg','.bmp'}
 
 READ_SCHEMA = {'type':'object','additionalProperties':False,'required':['id'],'properties':{
     'id':{'type':'integer','description':'The terminal\'s id from list_tabs or open_tab.'},
@@ -244,10 +251,11 @@ class Connection:
                  'terminal. Relay doesn\'t switch to the tab.',
                  self.open_tab,OPEN_SCHEMA,read_only=False),
             Tool('show','Show the user something in Relay, beside your chat: a plan, a table, '
-                 'a diff, an image or chart, some lines of code, or an HTML page. Use it when '
+                 'a diff, an image or chart, or some lines of code. Use it when '
                  'seeing beats reading, not for every reply. It opens over the chat if the user '
-                 'is looking at it and not typing; otherwise it waits in your Relay chip. '
-                 'Give exactly one of markdown, diff or path.',self.show,SHOW_SCHEMA),
+                 'is in this chat; otherwise when they go to it. Save anything you make '
+                 'only to show, such as a chart or screenshot, in the folder whoami names: it lasts '
+                 'as long as this chat. Give exactly one of markdown, diff or path.',self.show,SHOW_SCHEMA),
             Tool('read_tab','Read the latest output of a terminal tab in this project, the same '
                  'terminal the user sees, and what is running in it. The first time, Relay asks the '
                  'user to let you view it.',self.read_tab,READ_SCHEMA),
@@ -280,7 +288,7 @@ class Connection:
         """What a Relay terminal needs so its agents find the connection."""
         return {'RELAY_SOCKET':str(self.path),'RELAY_SESSION':session.key,
                 'RELAY_MCP_COMMAND':str(self.launcher),'RELAY_MCP_CONFIG':str(self.claude_config),
-                'RELAY_AGENT_NOTE':AGENT_NOTE}
+                'RELAY_AGENT_NOTE':AGENT_NOTE,'RELAY_SCRATCH':str(self.scratch(session))}
 
     def close(self):
         self.service.stop()
@@ -470,6 +478,18 @@ class Connection:
             self.links[key] = Link(agent,term,level,process=agent_process(agent))
         self.links_changed(agent,term)
 
+    def end_chats(self):
+        """A chat that ended takes what it showed with it: its list, and the
+        files in its temporary folder. Files kept elsewhere stay."""
+        for s in self.sessions():
+            if s.display_process and not process_alive(s.display_process):
+                s.display_process = None
+                s.displays.clear()
+                folder = Path(self.app.runtime.name)/'shown'/s.key
+                for child in folder.glob('*') if folder.is_dir() else ():
+                    shutil.rmtree(child,ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
+                GLib.idle_add(lambda s=s: s.window.display_ended(s) or False)
+
     def links_changed(self,*tabs):
         windows = []
         for t in tabs:
@@ -582,8 +602,16 @@ class Connection:
 
     def whoami(self,session,args):
         w = session.window
-        return {'tab':session.title,'harness':session.brand.name if session.brand else None,
-                'project':w.name,'path':str(w.path),'relay':VERSION}
+        return {'tab':session.title,'id':session.tab_id,'harness':session.brand.name if session.brand else None,
+                'project':w.name,'path':str(w.path),'relay':VERSION,
+                'scratch_folder':str(self.scratch(session))}
+
+    def scratch(self,session):
+        """This chat's own temporary folder, for things made only to show the
+        user. Relay empties it when the chat ends."""
+        folder = Path(self.app.runtime.name)/'shown'/session.key
+        folder.mkdir(parents=True,exist_ok=True)
+        return folder
 
     def list_tabs(self,session,args):
         tabs = []
@@ -600,27 +628,38 @@ class Connection:
         return {'project':session.window.name,'tabs':tabs}
 
     def show(self,session,args):
-        title = args.get('title')
+        message,title = args.get('message'),args.get('title') or ''
         given = [k for k in DISPLAY_KINDS if args.get(k)]
-        if not isinstance(title,str) or not title.strip():
-            raise ValueError('Give a short title.')
+        if not isinstance(message,str) or not message.strip() or not isinstance(title,str):
+            raise ValueError('Give a one-line message for the user.')
+        title = title.strip() or message.strip()
         if len(given)!=1:
             raise ValueError('Give exactly one of markdown, diff or path.')
         kind = given[0]
         value = args[kind]
         if not isinstance(value,str):
             raise ValueError(f'{kind} must be a string.')
-        item = {'title':title.strip()[:80],'kind':kind,'at':time.time(),'folder':str(session.cwd)}
+        item = {'title':title.strip()[:80],'message':message.strip()[:240],'kind':kind,
+                'type':{'markdown':'doc','diff':'diff'}.get(kind),'at':time.time(),'folder':str(session.cwd)}
         if kind=='path':
             path = (Path(session.cwd)/Path(value).expanduser()).resolve()
             # Agents keep charts and screenshots in a temporary folder, often their own under /tmp.
-            roots = [Path(session.window.path),Path(session.cwd),Path(tempfile.gettempdir()),Path('/tmp')]
+            roots = [Path(session.window.path),Path(session.cwd),Path(tempfile.gettempdir()),Path('/tmp'),
+                     self.scratch(session)]
             if not any(_inside(path,r) for r in roots):
                 raise ValueError('path must be inside the project or the temporary folder.')
             if not path.is_file():
                 raise ValueError(f'No file at {path}.')
+            suffix = path.suffix.lower()
+            if suffix in ('.html','.htm','.xhtml'):
+                raise ValueError('Relay doesn\'t show HTML pages. Tell the user the path so they can '
+                                 'open it in their browser.')
+            if suffix in IMAGE_SUFFIXES:
+                check_image(path)
             item['path'] = str(path)
             item['folder'] = str(path.parent)
+            item['type'] = ('image' if suffix in IMAGE_SUFFIXES else 'doc' if suffix in ('.md','.markdown')
+                            else 'diff' if suffix in ('.diff','.patch') else 'code')
             lines = args.get('lines')
             if lines:
                 if not isinstance(lines,str) or not all(x.isdigit() for x in lines.split('-',1)):
@@ -629,10 +668,12 @@ class Connection:
                 item['lines'] = (int(first),int(last or first))
         else:
             item['text'] = value
+        if session.display_process is None or not process_alive(session.display_process):
+            session.display_process = agent_process(session)
         opened = session.window.shown(session,item)
         return {'shown':True,'opened':opened,
                 'note':'The user sees it now.' if opened else
-                       'It waits in your Relay chip until the user opens it.'}
+                       'It opens when the user goes to this chat.'}
 
     def read_tab(self,session,args):
         term = self.terminal(session,args)
@@ -730,6 +771,22 @@ class Connection:
 
 def tab_brand(kind):
     return {'claude':'Claude Code','codex':'Codex','agy':'Antigravity'}.get(kind,kind)
+
+
+def check_image(path):
+    """Refuse an image that won't draw, such as an SVG that isn't valid XML,
+    so the agent hears why and can fix it, instead of the user seeing an error."""
+    import gi
+    gi.require_version('GdkPixbuf','2.0')
+    from gi.repository import GdkPixbuf
+    if path.stat().st_size>20_000_000:
+        raise ValueError('The image is over 20 MB.')
+    try:
+        GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path),64,64,True)
+    except GLib.Error as error:
+        why = error.message.split(': ',1)[-1] if '”: ' in error.message else error.message
+        raise ValueError(f'Relay can\'t draw {path.name}: {why.strip().rstrip(".")}. Fix the file and '
+                         'show it again.') from None
 
 
 def agent_process(session):

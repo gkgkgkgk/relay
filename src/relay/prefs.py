@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 
-DEFAULTS = {'read_size':15,'read_family':1,'animate':True}
+DEFAULTS = {'read_size':15,'read_family':1,'animate':True,'layouts':{}}
 FAMILIES = ('sans-serif','monospace','serif')
 
 

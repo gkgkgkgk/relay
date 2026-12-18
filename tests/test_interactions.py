@@ -589,7 +589,7 @@ class InteractionTests(unittest.TestCase):
         s1,s2 = fake_session(),fake_session()
         app = NS(projects={Path('/tmp/p'):'win'},refresh=Mock())
         w = NS(sessions=[s1,s2],active=s1,path=Path('/tmp/p'),app=app,stack=Mock(),
-               tint=object(),get_display=lambda:None,dismiss_layers=Mock(),destroy=Mock())
+               tint=object(),get_display=lambda:None,dismiss_layers=Mock(),destroy=Mock(),wall=Mock())
         with patch.object(Gtk.StyleContext,'remove_provider_for_display'):
             Project.terminate(w)
         self.assertEqual(w.sessions,[])

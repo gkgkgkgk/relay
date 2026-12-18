@@ -23,18 +23,32 @@ One local MCP server that Claude Code, Codex and Antigravity all connect to. Rel
 Agents use the same terminals you do: they read them, type into them, and run servers and builds there instead of in the background, so you can see, rerun or stop them yourself.
 
 - Done: `read_tab` and `send_to_tab`, and `open_tab` with run. The first time an agent views or uses a terminal, Relay asks you, with Deny focused. Each link between a thread and a terminal is Off, View or Run. You set it from a small pill in the terminal's corner or from the agent's Relay chip, and it applies from the agent's next call. After a no, the agent can't ask again. The pill brightens while an agent reads or types, and the sidebar marks the terminal. A link ends when its agent process stops.
-- Left: waiting for a pattern, such as a server's "ready on port", rather than for output to settle. You can't share a terminal with an agent before it asks.
+- Left: you can't share a terminal with an agent before it asks.
+- Dropped: waiting for a pattern, such as a server's "ready on port". The agent already decides when to look again with `read_tab`, which is enough.
 
 ### Show a display
 
 An agent shows you something it would rather show than describe. It's a way for the model to communicate, not a place to build UI.
 
-- Done: `show`, for Markdown with local images, diffs, images, numbered lines of code, and HTML pages, which open in your browser. It opens in the reader only when you're looking at that chat and not typing. Otherwise it waits, counted and highlighted, in the agent's Relay chip, which also lists everything shown so you can reopen it. No new surface: the reader and the chip already existed.
+- Done: `show`, for Markdown with local images, diffs, images and numbered lines of code. Each comes with a line from the agent. The agent's Relay chip lists everything shown so you can reopen it. An image that won't draw, such as an SVG that isn't valid XML, goes back to the agent with the reason.
 - Tried on six cases: a plan with a comparison table, a benchmark chart, a proposed diff, before and after screenshots, lines of code to point at, and an HTML mockup. Charts, diffs and before/after screenshots are clearly better than the terminal. Plans and tables are better. Code lines help a little. HTML is only a pointer to the browser, which is right, since you'd open it there anyway.
 - Verdict: keep it. Watch whether agents overuse it once they have it; its description asks for "when seeing beats reading". If they do, tighten the description before adding rules.
-- Left: no live HTML rendering, which would need WebKitGTK and a sandbox. No way back from a display to the chat, such as a comment on a line.
+- Done: a sheet rising from the message box, with the agent's line on top, rather than the full-window reader. Tried three placements: covering the conversation, a sheet, and a side panel. The sheet won, on our own look and an outside review. Covering hides what the display answers, and a side panel squeezes wide content. Things shown last as long as the chat, with their files in the chat's temporary folder.
+- Done: the chip in tabs (Shown, Terminals, Calls), each an icon and a count, with an icon for each kind of thing shown. Ctrl Shift S opens it, Tab cycles the tabs, ↑ ↓ and Enter choose, and Esc closes. Nothing moves sideways: a terminal's levels open as rows below it, so one direction means one thing. Tried one list with headings, and a separate chip for each kind. Headings were as busy as before, and separate chips added surfaces.
+- Dropped for now: HTML pages. They belong in the browser, and rendering them in Relay would need WebKitGTK and a sandbox.
+- Left: no way back from a display to the chat, such as a comment on a line.
 
 ## Shaping
+
+### The wall: several tabs at once
+
+Like a security-camera wall, with one keyboard: a project's tabs on screen together.
+
+- Done: three layouts, **One**, **Two** side by side, and a **Grid** of up to four. The header icons switch between them, and each project remembers its layout. The tabs are the tiles, so there's nothing to configure but the layout. One message box at the bottom types into the focused tile, and a line above it says where keys go. Ctrl Shift G opens Arrange, a mode with plain keys: arrows focus, Shift arrows swap, Tab changes the layout, 1–9 shows a tab, Delete takes one off, and Enter finishes. Ctrl Tab steps through the tiles. (Ctrl Alt arrows came first, but desktops use them for workspaces.) With the mouse: click to focus, drag a tab from the sidebar onto a tile, drag a tile onto another to swap, and ✕ to take one off. Tiles keep their places, even across layouts. An agent's tile shows its chat, never the raw CLI. A tile that needs you turns amber.
+- Dropped: One and a strip. Small tiles of terminal text aren't readable, and the sidebar's dots already show who needs you. The rule: a tile must be large enough to read, so the grid stops at four.
+- Not doing: a freeform grid with resizable panes, or tabs torn off into their own windows. Both make you manage a layout.
+- Learned: the chat view read "the visible screen" from the focused tab, so other tiles showed the wrong screen. Changing layouts now carries running chats over instead of rebuilding them, so conversations don't replay.
+- Left: try it with real work. Watch whether Grid earns its place next to Two, and whether software rendering keeps up with four live tiles.
 
 ### Handoffs and catch-up
 

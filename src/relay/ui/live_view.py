@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 import math
 import re
 import time
-from pathlib import Path
 from urllib.parse import urlparse,unquote
 import gi
 gi.require_version('Gtk','4.0')
@@ -23,6 +22,7 @@ from relay.agents.parsing import (GENERIC, _ART, _META, _PROMPT, _RULE, _SCREEN_
 from relay.ui import attachments, fx
 from relay.ui.dictation import Voice
 from relay.ui import mic_level
+from relay.ui.widgets import clear
 from relay.ui.preview import IMAGES
 
 _DECODER = ThreadPoolExecutor(max_workers=2,thread_name_prefix='relay-preview')
@@ -115,16 +115,23 @@ class LiveView(Gtk.Box):
         self.set_vexpand(True)
         pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4,vexpand=True)
         self.append(pane)
+        self.pane = pane
+        self.passive = False    # on the wall and not focused: its input waits in the tile, hidden
         pane.add_css_class('live')
         pane.add_css_class('live-'+self.brand.provider)
         header = Gtk.Box(spacing=10)
         pane.append(header)
+        self.header = header
         self.symbol = Gtk.Label()
         self.symbol.add_css_class('signature')
         header.append(self.symbol)
         title = Gtk.Label(label=self.brand.name)
         title.add_css_class('title')
         header.append(title)
+        # On the wall, several chats show at once: each says which tab it is.
+        self.tab_name = Gtk.Label(visible=False,ellipsize=Pango.EllipsizeMode.END,max_width_chars=40)
+        self.tab_name.add_css_class('tab-name')
+        header.append(self.tab_name)
         self.status = Gtk.Label(xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
         self.status.add_css_class('small')
         self.started_work = 0
@@ -156,38 +163,50 @@ class LiveView(Gtk.Box):
         end.add_css_class('stop-btn')
         end.connect('clicked',lambda *_: window.voice_action('end'))
         self.call_bar.append(end)
-        # What this tab's agent asked Relay through its connection.
-        self.relay_button = Gtk.MenuButton(has_frame=False,visible=False,
-                                           tooltip_text='What this agent asked Relay')
+        # The agent's link to Relay: Relay's mark and its calls, then an icon and
+        # a count for terminals it may use and things it showed you. Clicking
+        # a part opens the popover on that part's tab.
+        self.relay_button = Gtk.MenuButton(has_frame=False,visible=False)
         self.relay_button.add_css_class('relay-calls')
-        chip = Gtk.Box(spacing=6)
-        mark = Gtk.Image.new_from_file(str(ICONS/'relay-mark.svg'))
-        mark.set_pixel_size(12)
-        chip.append(mark)
-        self.relay_count = Gtk.Label()
-        chip.append(self.relay_count)
-        # Terminals this agent may use: a terminal glyph and how many.
-        self.relay_terms = Gtk.Box(spacing=3,visible=False)
-        self.relay_terms.append(Gtk.Image(file=str(ICONS/'terminal.svg'),pixel_size=11))
-        self.relay_terms_count = Gtk.Label()
-        self.relay_terms.append(self.relay_terms_count)
-        chip.append(self.relay_terms)
-        # What the agent showed: a display glyph and how many, brighter while unseen.
-        self.relay_shows = Gtk.Box(spacing=3,visible=False)
-        self.relay_shows.append(Gtk.Image(file=str(ICONS/'display.svg'),pixel_size=11))
-        self.relay_shows_count = Gtk.Label()
-        self.relay_shows.append(self.relay_shows_count)
-        chip.append(self.relay_shows)
+        chip = Gtk.Box(spacing=9)
+        self.relay_parts = {}
+        for key,icon in (('calls','relay-mark'),('terminals','terminal'),('shown','display')):
+            part = Gtk.Box(spacing=4)
+            part.append(Gtk.Image(file=str(ICONS/f'{icon}.svg'),pixel_size=12 if key=='calls' else 11))
+            count = Gtk.Label()
+            part.append(count)
+            if key=='shown':
+                dot = Gtk.Label(label='•',visible=False)
+                dot.add_css_class('unseen-dot')
+                part.append(dot)
+                self.relay_dot = dot
+            press = Gtk.GestureClick()
+            press.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            press.connect('pressed',lambda *_a,key=key: setattr(self,'relay_want',key))
+            part.add_controller(press)
+            chip.append(part)
+            self.relay_parts[key] = (part,count)
         self.relay_button.set_child(chip)
         relay_pop = Gtk.Popover()
-        self.relay_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
-        self.relay_list.add_css_class('relay-log')
-        relay_pop.set_child(Gtk.ScrolledWindow(child=self.relay_list,propagate_natural_height=True,
-            propagate_natural_width=True,max_content_height=420,min_content_width=420,
-            hscrollbar_policy=Gtk.PolicyType.NEVER))
+        relay_pop.add_css_class('relay-pop')
+        self.relay_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=6)
+        self.relay_body.add_css_class('relay-log')
+        relay_pop.set_child(self.relay_body)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect('key-pressed',lambda _c,key,_code,mods: self.relay_key(key,mods))
+        relay_pop.add_controller(keys)
+        relay_pop.connect('show',lambda *_: self.relay_opened())
+        relay_pop.connect('closed',lambda *_: GLib.idle_add(lambda: self.editor.grab_focus() and False))
         self.relay_button.set_popover(relay_pop)
         self.relay_shown = None
         self.relay_fresh = None
+        self.relay_page = None      # the tab the user last looked at
+        self.relay_want = None      # the tab a click on the chip asked for
+        self.relay_rows = {}        # tab -> [(row widget, kind, thing)]
+        self.relay_tabs = {}        # tab -> its toggle in the segment bar
+        self.relay_cursor = -1      # the row the keys are on; -1 is the tab bar
+        self.relay_choosing = None  # the terminal whose choices are open below it
         header.append(self.relay_button)
         self.find_bar = Gtk.Box(spacing=6,visible=False)
         self.find_bar.add_css_class('find-bar')
@@ -430,7 +449,9 @@ class LiveView(Gtk.Box):
         self.fade = None
         self.fresh = self.buf.create_tag('fresh',foreground='#ababab')
         self.render_queue()
+        self.display_card = None
         self.render_relay()
+        GLib.idle_add(self.open_unseen)
 
     def start(self):
         self.running = True
@@ -438,7 +459,8 @@ class LiveView(Gtk.Box):
         self.refresh()
         self.indicator()
         self.timer = GLib.timeout_add(140,self.indicator)
-        self.focus_input()
+        if not self.passive:        # a tile in the background never takes the keys
+            self.focus_input()
 
     def focus_input(self):
         (self.session.term if self.session.direct else self.editor).grab_focus()
@@ -547,7 +569,7 @@ class LiveView(Gtk.Box):
         if self.session.direct=='input' and mode is None:
             self.window.input_done(self.session)
         self.session.direct = mode
-        self.bottom.set_visible(not mode)
+        self.bottom.set_visible(not mode and not self.passive)
         if mode=='screen':
             self.choice.set_visible(False)
             self.slash_box.set_visible(False)
@@ -821,15 +843,319 @@ class LiveView(Gtk.Box):
         self.call_bar.set_sensitive(not self.session.direct and not call.pending and
                                     not self.sending and self.session.state!='approval')
 
-    def render_relay(self,force=False):
-        """The connection chip: the terminals this agent may use, how many
-        calls, and each call with Relay's answer."""
+    def dock(self,slot):
+        """The wall's one input box is this chat's: its input row moves there."""
+        self.passive = False
+        self.bottom.get_parent().remove(self.bottom)
+        slot.append(self.bottom)
+        self.bottom.set_visible(not self.session.direct)
+
+    def undock(self,passive=True):
+        parent = self.bottom.get_parent()
+        if parent is not self.pane:
+            parent.remove(self.bottom)
+            self.pane.insert_child_after(self.bottom,self.queue_scroll)
+        self.passive = passive
+        self.bottom.set_visible(not passive and not self.session.direct)
+
+    def show_display(self,item):
+        """What the agent showed, in a sheet rising from the message box with
+        the agent's line on top. The message box keeps the user's keys."""
+        from relay.ui.widgets import brand_mark
+        self.close_display()
+        item['seen'] = True
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=10,valign=Gtk.Align.END)
+        card.add_css_class('display-card')
+        head = Gtk.Box(spacing=10)
+        head.append(brand_mark(self.brand))
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2,hexpand=True)
+        message = Gtk.Label(label=item.get('message') or item['title'],xalign=0,wrap=True,
+                            wrap_mode=Pango.WrapMode.WORD_CHAR)
+        message.add_css_class('display-message')
+        words.append(message)
+        line = Gtk.Box(spacing=6)
+        line.append(Gtk.Image(file=str(ICONS/f'show-{item.get("type","doc")}.svg'),pixel_size=12))
+        what = Gtk.Label(label=item['title'] if item['title']!=item.get('message') else
+                         {'doc':'Document','diff':'Diff','image':'Image','code':'Code'}
+                         .get(item.get('type'),'Shown'),xalign=0,ellipsize=Pango.EllipsizeMode.END)
+        what.add_css_class('display-title')
+        line.append(what)
+        words.append(line)
+        head.append(words)
+        hint = Gtk.Label(label='Esc  Close',valign=Gtk.Align.START)
+        hint.add_css_class('display-hint')
+        head.append(hint)
+        close = Gtk.Button(has_frame=False,valign=Gtk.Align.START,tooltip_text='Close  Esc',
+                           focus_on_click=False,focusable=False)
+        close.set_child(Gtk.Label(label='✕'))
+        close.add_css_class('display-close')
+        close.connect('clicked',lambda *_: self.close_display())
+        head.append(close)
+        card.append(head)
+        try:
+            body = self.window.display_view(item)
+        except (OSError,ValueError,GLib.Error,RecursionError,UnicodeError) as error:
+            body = Gtk.Label(label=str(error),xalign=0,wrap=True,wrap_mode=Pango.WrapMode.WORD_CHAR)
+        # As tall as it needs, up to two thirds of the conversation. Anything
+        # wider than the window scrolls sideways rather than pushing past it.
+        room = self.scroll_overlay.get_height() or 600
+        self.display_scroll = Gtk.ScrolledWindow(child=body,propagate_natural_height=True,
+                                                 max_content_height=max(160,int(room*.68)-80),
+                                                 hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+        card.append(self.display_scroll)
+        # The conversation steps back behind a dark layer, so the sheet reads
+        # on its own. Clicking the layer closes the sheet.
+        scrim = Gtk.Box(hexpand=True,vexpand=True)
+        scrim.add_css_class('display-scrim')
+        away = Gtk.GestureClick()
+        away.connect('released',lambda *_: self.close_display())
+        scrim.add_controller(away)
+        self.scroll_overlay.add_overlay(scrim)
+        self.scroll_overlay.add_overlay(card)
+        self.display_card,self.display_scrim = card,scrim
+        self.scroll.add_css_class('behind-display')
+        self.render_relay(force=True)
+
+    def close_display(self):
+        card = getattr(self,'display_card',None)
+        if card is not None:
+            self.scroll_overlay.remove_overlay(card)
+            self.scroll_overlay.remove_overlay(self.display_scrim)
+            self.display_card = self.display_scrim = None
+            self.scroll.remove_css_class('behind-display')
+            return True
+        return False
+
+    def page_display(self,down):
+        """Page Up and Down scroll an open display; False if none is open."""
+        if getattr(self,'display_card',None) is None:
+            return False
+        adj = self.display_scroll.get_vadjustment()
+        adj.set_value(adj.get_value()+adj.get_page_size()*(.9 if down else -.9))
+        return True
+
+    def open_unseen(self):
+        """Coming back to a chat with something new to see: show the newest."""
+        fresh = [d for d in self.session.displays if not d['seen']]
+        if fresh and self.window.composer is self:
+            self.show_display(fresh[-1])
+        return False
+
+    def open_relay(self):
+        """Ctrl Shift S: the chip's popover, from the keyboard."""
+        if self.relay_button.get_visible():
+            self.relay_button.popup()
+            return True
+        return False
+
+    def relay_opened(self):
+        want = self.relay_want or ('shown' if any(not d['seen'] for d in self.session.displays) else None)
+        self.relay_want = None
+        if self.relay_choosing is not None:
+            self.relay_choosing = None
+            self.render_relay(force=True)
+        if want in self.relay_tabs:
+            self.relay_tabs[want].set_active(True)
+        self.relay_cursor = -1
+        self.move_relay(1)
+
+    def relay_rows_here(self):
+        return self.relay_rows.get(self.relay_page,[])
+
+    def move_relay(self,step):
+        rows = self.relay_rows_here()
+        self.relay_cursor = max(-1,min(len(rows)-1,self.relay_cursor+step))
+        for name,items in self.relay_rows.items():
+            for i,(row,_kind,_thing) in enumerate(items):
+                if name==self.relay_page and i==self.relay_cursor:
+                    row.add_css_class('cursor')
+                else:
+                    row.remove_css_class('cursor')
+        for name,tab in self.relay_tabs.items():
+            if self.relay_cursor<0 and name==self.relay_page:
+                tab.add_css_class('cursor')
+            else:
+                tab.remove_css_class('cursor')
+        kind = rows[self.relay_cursor][1] if 0<=self.relay_cursor<len(rows) else None
+        hint = getattr(self,'relay_hint',None)
+        if hint is not None:
+            tabs = 'Tab  Next tab    ' if len(self.relay_tabs)>1 else ''
+            if kind=='choice':
+                hint.set_text('↑ ↓  Move    Enter  Choose    Esc  Back')
+            else:
+                hint.set_text(tabs+'↑ ↓  Move    '+{'terminal':'Enter  Access',
+                                                    'call':'Enter  Answer'}.get(kind,'Enter  Open')+'    Esc  Close')
+        if 0<=self.relay_cursor<len(rows):
+            # Keep the row in view as the keys move down a long list.
+            row = rows[self.relay_cursor][0]
+            scroll = row.get_ancestor(Gtk.ScrolledWindow)
+            if scroll is not None:
+                ok,bounds = row.compute_bounds(scroll.get_child())
+                if ok:
+                    adj = scroll.get_vadjustment()
+                    y,h = bounds.get_y(),bounds.get_height()
+                    if y<adj.get_value():
+                        adj.set_value(y)
+                    elif y+h>adj.get_value()+adj.get_page_size():
+                        adj.set_value(y+h-adj.get_page_size())
+
+    def relay_key(self,key,mods):
+        """Arrows and Enter in the chip's popover: Left and Right change tabs,
+        or the level on a terminal row; Up and Down move; Enter opens."""
+        if mods & (Gdk.ModifierType.CONTROL_MASK|Gdk.ModifierType.ALT_MASK):
+            return False
+        if key==Gdk.KEY_Escape:
+            return self.relay_back()     # otherwise the menu closes itself
+        rows = self.relay_rows_here()
+        here = rows[self.relay_cursor] if 0<=self.relay_cursor<len(rows) else None
+        if key in (Gdk.KEY_Up,Gdk.KEY_Down):
+            self.move_relay(-1 if key==Gdk.KEY_Up else 1)
+            return True
+        if key in (Gdk.KEY_Tab,Gdk.KEY_ISO_Left_Tab):
+            step = -1 if key==Gdk.KEY_ISO_Left_Tab or mods & Gdk.ModifierType.SHIFT_MASK else 1
+            if self.relay_choosing:
+                self.relay_back()
+            names = list(self.relay_tabs)
+            if len(names)>1:
+                at = names.index(self.relay_page) if self.relay_page in names else 0
+                self.relay_tabs[names[(at+step)%len(names)]].set_active(True)
+                self.relay_cursor = -1
+                self.move_relay(1)
+            return True
+        if key in (Gdk.KEY_Return,Gdk.KEY_KP_Enter,Gdk.KEY_space) and here:
+            row,kind,thing = here
+            if kind=='shown':
+                row.emit('clicked')
+            elif kind=='terminal':
+                # Its choices open as rows below it: the same keys pick one.
+                self.relay_choosing = thing
+                self.render_relay(force=True)
+                choices = [i for i,(_r,k,t) in enumerate(self.relay_rows_here()) if k=='choice']
+                current = [i for i in choices if self.relay_rows_here()[i][2][1]==thing.level]
+                self.relay_cursor = (current or choices)[0]-1
+                self.move_relay(1)
+            elif kind=='choice':
+                link,choice = thing
+                self.relay_choosing = None
+                if choice=='go':
+                    self.relay_button.popdown()
+                    link.term.window.select(link.term)
+                    return True
+                at = self.relay_cursor
+                if choice!=link.level:
+                    self.window.app.connection.set_level(link.agent,link.term,choice)
+                self.render_relay(force=True)
+                rows = self.relay_rows_here()
+                self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if t is link),min(at,len(rows)-1))
+                self.move_relay(0)
+            else:
+                row.set_expanded(not row.get_expanded())
+            return True
+        return False
+
+    def relay_back(self):
+        """Esc with a terminal's choices open closes them, back on its row."""
+        link = self.relay_choosing
+        if link is None:
+            return False
+        self.relay_choosing = None
+        self.render_relay(force=True)
+        rows = self.relay_rows_here()
+        self.relay_cursor = next((i for i,(_r,k,t) in enumerate(rows) if t is link),0)
+        self.move_relay(0)
+        return True
+
+    def relay_pages(self,calls,linked,displays):
+        """name -> rows for each kind there is: shown, terminals, calls.
+        Times show once, where they change."""
         from relay.ui import links as link_ui
+        conn = self.window.app.connection
+        pop = self.relay_button.get_popover()
+        pages = {}
+        def stamp(at,last):
+            when = time.strftime('%H:%M',time.localtime(at))
+            label = Gtk.Label(label=when if when!=last else '',width_chars=5,xalign=1)
+            label.add_css_class('dim-meta')
+            return label,when
+        if displays:
+            rows,last = [],None
+            for item in reversed(displays[-12:]):
+                row = Gtk.Button(has_frame=False,focusable=False,tooltip_text=item.get('message') or item['title'])
+                row.add_css_class('display-row')
+                if not item['seen']:
+                    row.add_css_class('unseen')
+                line = Gtk.Box(spacing=9)
+                line.append(Gtk.Image(file=str(ICONS/f'show-{item.get("type","doc")}.svg'),pixel_size=14))
+                line.append(Gtk.Label(label=item['title'],xalign=0,hexpand=True,
+                                      ellipsize=Pango.EllipsizeMode.END,max_width_chars=36))
+                when,last = stamp(item['at'],last)
+                line.append(when)
+                row.set_child(line)
+                def open_it(_b,item=item):
+                    pop.popdown()
+                    self.window.open_display(self.session,item)
+                row.connect('clicked',open_it)
+                rows.append((row,'shown',item))
+            pages['shown'] = rows
+        if linked:
+            rows = []
+            for l in linked:
+                # The chip's keys move a cursor, so its buttons don't take focus.
+                row = link_ui.link_row(conn,l,self.session,pop,focusable=False)
+                row.add_css_class('relay-row')
+                rows.append((row,'terminal',l))
+                if self.relay_choosing is l:
+                    for choice,text in (('off','Off  ·  it can\'t see this terminal'),
+                                        ('view','View  ·  it can read it'),
+                                        ('run','Run  ·  it can read it and type into it'),
+                                        ('go',f'Go to {l.term.title}')):
+                        line = Gtk.Box(spacing=8)
+                        line.add_css_class('relay-choice')
+                        tick = Gtk.Label(label='●' if choice==l.level else '',width_chars=2)
+                        tick.add_css_class('choice-tick')
+                        line.append(tick)
+                        line.append(Gtk.Label(label=text,xalign=0,hexpand=True))
+                        pick = Gtk.GestureClick()
+                        def picked(*_a,line=line):
+                            self.relay_cursor = [r for r,_k,_t in self.relay_rows_here()].index(line)
+                            self.relay_key(Gdk.KEY_Return,Gdk.ModifierType(0))
+                        pick.connect('released',picked)
+                        line.add_controller(pick)
+                        rows.append((line,'choice',(l,choice)))
+            pages['terminals'] = rows
+        if calls:
+            rows,last = [],None
+            for call in reversed(calls[-40:]):
+                notes = [] if call.ok else ['failed']
+                if not call.sure:
+                    notes.append('matched by folder')
+                row = Gtk.Expander()
+                head = Gtk.Box(spacing=8)
+                when,last = stamp(call.at,last)
+                head.append(when)
+                head.append(Gtk.Label(label=call.summary+(f'  · {" · ".join(notes)}' if notes else ''),
+                                      xalign=0,ellipsize=Pango.EllipsizeMode.END,max_width_chars=48))
+                row.set_label_widget(head)
+                row.add_css_class('relay-call')
+                if not call.ok:
+                    row.add_css_class('failed')
+                answer = Gtk.Label(label=call.result[:4000],xalign=0,wrap=True,selectable=True,
+                                   wrap_mode=Pango.WrapMode.WORD_CHAR,max_width_chars=64)
+                answer.add_css_class('relay-answer')
+                row.set_child(answer)
+                rows.append((row,'call',call))
+            pages['calls'] = rows
+        return pages
+
+    def render_relay(self,force=False):
+        """The connection chip, and its popover in tabs: what the agent showed
+        you, the terminals it may use, and every call it made."""
         calls = self.session.relay_calls
         conn = self.window.app.connection
         linked = [l for l in conn.links_of(self.session) if l.agent is self.session] if conn else []
         displays = self.session.displays
         unseen = sum(not d['seen'] for d in displays)
+        on = [l for l in linked if l.level!='off']
         self.relay_button.set_visible(bool(calls or linked or displays))
         shown = (len(calls),tuple((l.term.tab_id,l.level,l.term.title) for l in linked),
                  len(displays),unseen)
@@ -837,74 +1163,83 @@ class LiveView(Gtk.Box):
             return
         fresh = self.relay_shown is not None and len(calls)>self.relay_shown[0]
         self.relay_shown = shown
-        on = [l for l in linked if l.level!='off']
-        self.relay_count.set_text(f'Relay · {len(calls)}' if calls else 'Relay')
-        self.relay_terms.set_visible(bool(on))
-        self.relay_terms_count.set_text(str(len(on)))
-        self.relay_shows.set_visible(bool(displays))
-        self.relay_shows_count.set_text(str(unseen or len(displays)))
-        if unseen:
-            self.relay_shows.add_css_class('unseen')
-        else:
-            self.relay_shows.remove_css_class('unseen')
-        tip = f'{self.brand.name} asked Relay {len(calls)} time{"s" if len(calls)!=1 else ""}.'
-        if on:
-            tip += f' It can use {len(on)} terminal{"s" if len(on)!=1 else ""}.'
-        if unseen:
-            tip += f' {unseen} thing{"s" if unseen!=1 else ""} to show you.'
-        self.relay_button.set_tooltip_text(tip+' Click for details.')
-        while child := self.relay_list.get_first_child():
-            self.relay_list.remove(child)
-        if displays:
-            heading = Gtk.Label(label='Shown to you',xalign=0)
-            heading.add_css_class('relay-log-title')
-            self.relay_list.append(heading)
-            pop = self.relay_button.get_popover()
-            for item in reversed(displays[-12:]):
-                row = Gtk.Button(has_frame=False)
-                row.add_css_class('display-row')
-                if not item['seen']:
-                    row.add_css_class('unseen')
-                line = Gtk.Box(spacing=8)
-                line.append(Gtk.Image(file=str(ICONS/'display.svg'),pixel_size=13))
-                name = Gtk.Label(label=item['title'],xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END,
-                                 max_width_chars=40)
-                line.append(name)
-                when = time.strftime('%H:%M',time.localtime(item['at']))
-                kind = item['kind'] if item['kind']!='path' else Path(item['path']).suffix.lstrip('.') or 'file'
-                meta = Gtk.Label(label=f'{kind} · {when}')
-                meta.add_css_class('dim-meta')
-                line.append(meta)
-                row.set_child(line)
-                def open_it(_b,item=item):
-                    pop.popdown()
-                    self.window.open_display(self.session,item)
-                row.connect('clicked',open_it)
-                self.relay_list.append(row)
+        counts = {'calls':len(calls),'terminals':len(on),'shown':len(displays)}
+        for key,(part,count) in self.relay_parts.items():
+            part.set_visible(bool(counts[key]) or key=='calls' or key=='terminals' and bool(linked))
+            count.set_text(str(counts[key]) if counts[key] else '')
+            count.set_visible(bool(counts[key]))
+        self.relay_dot.set_visible(bool(unseen))
+        def plural(n,word):
+            return f'{n} {word}{"s" if n!=1 else ""}'
+        tip = [plural(len(calls),'call')] if calls else []
         if linked:
-            heading = Gtk.Label(label=f'Terminals {self.brand.name} can use',xalign=0)
-            heading.add_css_class('relay-log-title')
-            self.relay_list.append(heading)
-            for l in linked:
-                self.relay_list.append(link_ui.link_row(conn,l,self.session,self.relay_button.get_popover()))
-        heading = Gtk.Label(label=f'What {self.brand.name} asked Relay',xalign=0,visible=bool(calls))
-        heading.add_css_class('relay-log-title')
-        self.relay_list.append(heading)
-        for call in reversed(calls[-40:]):
-            when = time.strftime('%H:%M:%S',time.localtime(call.at))
-            notes = [] if call.ok else ['failed']
-            if not call.sure:
-                notes.append('tab matched by folder')
-            title = f'{when}   {call.summary}' + (f'   · {" · ".join(notes)}' if notes else '')
-            row = Gtk.Expander(label=title)
-            row.add_css_class('relay-call')
-            if not call.ok:
-                row.add_css_class('failed')
-            answer = Gtk.Label(label=call.result[:4000],xalign=0,wrap=True,selectable=True,
-                               wrap_mode=Pango.WrapMode.WORD_CHAR,max_width_chars=70)
-            answer.add_css_class('relay-answer')
-            row.set_child(answer)
-            self.relay_list.append(row)
+            tip.append(plural(len(on),'terminal'))
+        if displays:
+            tip.append(plural(len(displays),'thing')+' shown'+(f', {unseen} new' if unseen else ''))
+        self.relay_button.set_tooltip_text(f'{self.brand.name} and Relay · '+' · '.join(tip)+'  ·  Ctrl Shift S')
+        clear(self.relay_body)
+        pages = self.relay_pages(calls,linked,displays)
+        stack = Gtk.Stack(vhomogeneous=False,hhomogeneous=True)
+        bar = Gtk.Box(spacing=0,halign=Gtk.Align.START)
+        bar.add_css_class('linked')
+        bar.add_css_class('relay-segments')
+        self.relay_rows,self.relay_tabs = pages,{}
+        first = None
+        icons = {'shown':'display','terminals':'terminal','calls':'relay-mark'}
+        names = {'shown':'Shown to you','terminals':'Terminals it may use','calls':'Calls to Relay'}
+        for name,rows in pages.items():
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
+            for row,_kind,_thing in rows:
+                page.append(row)
+            stack.add_named(page,name)
+            tab = Gtk.ToggleButton(focusable=False,tooltip_text=names[name])
+            face = Gtk.Box(spacing=5)
+            face.append(Gtk.Image(file=str(ICONS/f'{icons[name]}.svg'),pixel_size=12))
+            face.append(Gtk.Label(label=str(sum(k!='choice' for _r,k,_t in rows))))
+            if name=='shown' and unseen:
+                dot = Gtk.Label(label='•')
+                dot.add_css_class('unseen-dot')
+                face.append(dot)
+            tab.set_child(face)
+            if first is None:
+                first = tab
+            else:
+                tab.set_group(first)
+            def chosen(tab,name=name):
+                if tab.get_active():
+                    stack.set_visible_child_name(name)
+                    self.relay_page = name
+                    title.set_text(names[name])
+            tab.connect('toggled',chosen)
+            bar.append(tab)
+            self.relay_tabs[name] = tab
+        top = Gtk.Box(spacing=10)
+        top.append(bar)
+        title = Gtk.Label(xalign=0,hexpand=True)
+        title.add_css_class('relay-page-title')
+        top.append(title)
+        bar.set_visible(len(pages)>1)
+        self.relay_body.append(top)
+        # Open on what matters now: something new to see, else where the user last was.
+        # While it's open, the user's tab stays put.
+        open_now = self.relay_button.get_active()
+        page = (self.relay_page if self.relay_page in pages and (open_now or not unseen)
+                else 'shown' if unseen else next(iter(pages)))
+        self.relay_page = None
+        self.relay_tabs[page].set_active(True)
+        if self.relay_page!=page:      # a lone tab is already active
+            stack.set_visible_child_name(page)
+            self.relay_page = page
+            title.set_text(names[page])
+        self.relay_body.append(Gtk.ScrolledWindow(child=stack,propagate_natural_height=True,
+                                                  propagate_natural_width=True,max_content_height=380,
+                                                  min_content_width=360,hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.relay_hint = Gtk.Label(xalign=0)
+        self.relay_hint.add_css_class('relay-hint')
+        self.relay_body.append(self.relay_hint)
+        if open_now:
+            self.relay_cursor = min(self.relay_cursor,len(pages[self.relay_page])-1)
+            self.move_relay(0)
         if fresh:
             # A brief glow says a call just happened, without taking focus.
             self.relay_button.add_css_class('fresh')
@@ -1171,7 +1506,7 @@ class LiveView(Gtk.Box):
         self.tick = None
         if self.sending or not self.running or self.session.leaving_input:
             return False
-        screen,cursor = self.window.visible_text(),self.session.cursor_line()
+        screen,cursor = self.window.visible_text(self.session),self.session.cursor_line()
         mode = self.session.direct
         detected_menu = approvals.parse(screen)
         if mode=='slash':
@@ -1761,7 +2096,7 @@ class LiveView(Gtk.Box):
 
     def actions(self):
         selected = self.buf.get_selection_bounds()
-        text = self.buf.get_text(*selected,True) if selected else self.window.visible_text()
+        text = self.buf.get_text(*selected,True) if selected else self.window.visible_text(self.session)
         if not selected:
             self.window.message_actions(text,self.session.directory(),review=True)
             return
