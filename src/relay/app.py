@@ -1145,6 +1145,9 @@ class Project(Gtk.ApplicationWindow):
             self.dismiss_layers()
             self.wall.build()
         self.wall.sync()
+        for s in self.sessions:
+            if self.wall.tile(s) is None:
+                s.render_head()
         # Chips offer the project's terminals: a tab opening or closing changes them.
         for view in [t.live for t in self.wall.tiles if t.live]+[self.composer]:
             if view is not None and view.session in self.sessions:
@@ -2523,6 +2526,15 @@ class Project(Gtk.ApplicationWindow):
                 session.queue_paused = True
             if not sent:
                 session.inserted = raw_text
+                frame = parsing.prompt_frame(session.screen(),session.cursor_line())
+                if from_queue is None and parsing.input_field(*frame).strip():
+                    # The paste is in the CLI's input: the message lives there now,
+                    # so Enter sends it once and Esc brings it back to the draft.
+                    session.draft.set_text('')
+                    if current():
+                        current().attachments.clear()
+                    else:
+                        session.dropped.clear()
             v = current()
             if v:
                 v.sending = False
@@ -2538,7 +2550,7 @@ class Project(Gtk.ApplicationWindow):
                     v.pulse_sent()
                 if not sent:
                     v.show_panel('input',session.screen(),session.cursor_line())
-                    self.notice('Check the agent input before pressing Enter.')
+                    self.notice(f'Your message is in {brand.name}\'s input · Enter sends it, Esc brings it back')
                 v.changed()
             elif not sent and from_queue is not None:
                 self.notice(f'{session.title} · queued message paused. Check its input.')

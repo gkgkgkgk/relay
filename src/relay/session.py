@@ -59,8 +59,29 @@ class Session:
         self.status = Path(window.app.runtime.name)/uuid.uuid4().hex
         self.term = t = Vte.Terminal(hexpand=True, vexpand=True)
         t.set_cursor_shape(Vte.CursorShape.IBEAM)
-        # A terminal shared with agents carries a small pill in its corner.
-        self.view = Gtk.Overlay(child=t)
+        # Every tab has the same header line as an agent's chat: what runs
+        # there, its name on the wall, and on the right the pill that shows
+        # which agents share it.
+        self.head = Gtk.Box(spacing=10)
+        self.head.add_css_class('tab-head')
+        icon = Gtk.Image(file=str(ICONS/'terminal.svg'),pixel_size=13)
+        icon.add_css_class('signature')
+        self.head.append(icon)
+        self.head_title = Gtk.Label(label=self.name)
+        self.head_title.add_css_class('title')
+        self.head.append(self.head_title)
+        self.head_tab = Gtk.Label(visible=False,ellipsize=Pango.EllipsizeMode.END,max_width_chars=40)
+        self.head_tab.add_css_class('tab-name')
+        self.head.append(self.head_tab)
+        self.head.append(Gtk.Box(hexpand=True))
+        self.head_end = Gtk.Box(spacing=8,valign=Gtk.Align.CENTER)
+        self.head.append(self.head_end)
+        column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        column.add_css_class('term-column')
+        column.append(self.head)
+        column.append(t)
+        self.view = Gtk.Overlay(child=column)
+        self.links_choosing = None   # the link whose choices are open in the pill
         self.link_pill = None
         self.link_glow = None
         self.glide = CursorGlide(t,enabled=lambda: not self.argv and
@@ -554,7 +575,7 @@ class Session:
         Click it to change that or go to the agent."""
         from relay.ui import links as link_ui
         shared = self.shared_with()
-        drawn = tuple((l.agent.tab_id,l.agent.title,l.level) for l in shared)
+        drawn = (tuple((l.agent.tab_id,l.agent.title,l.level) for l in shared),self.links_choosing)
         if drawn==getattr(self,'links_drawn',()) and (self.link_pill is None or
                                                      self.link_pill.get_visible()==bool(shared)):
             return
@@ -564,13 +585,17 @@ class Session:
                 self.link_pill.set_visible(False)
             return
         if self.link_pill is None:
-            pill = self.link_pill = Gtk.MenuButton(halign=Gtk.Align.END,valign=Gtk.Align.START,
-                                                   has_frame=False,can_focus=False)
+            pill = self.link_pill = Gtk.MenuButton(valign=Gtk.Align.CENTER,has_frame=False,can_focus=False)
             pill.add_css_class('link-pill')
             pop = Gtk.Popover(has_arrow=False)
             pop.add_css_class('link-pop')
             pill.set_popover(pop)
-            self.view.add_overlay(pill)
+            def closed(*_):
+                if self.links_choosing is not None:
+                    self.links_choosing = None
+                    GLib.idle_add(lambda: self.render_links() or False)
+            pop.connect('closed',closed)
+            self.head_end.prepend(pill)
         pill = self.link_pill
         pill.set_visible(True)
         on = [l for l in shared if l.level!='off']
@@ -591,9 +616,40 @@ class Session:
         pop = pill.get_popover()
         body = box(True,spacing=6)
         body.append(label('Agents with access to this terminal','relay-log-title'))
+        conn = self.window.app.connection
+        def clicked(widget,action):
+            press = Gtk.GestureClick()
+            press.connect('released',lambda *_: GLib.idle_add(lambda: action() or False))
+            widget.add_controller(press)
         for l in shared:
-            body.append(link_ui.link_row(self.window.app.connection,l,self,pop))
+            row = link_ui.link_row(l,self)
+            row.add_css_class('relay-row')
+            def toggle(l=l):
+                self.links_choosing = None if self.links_choosing==l.key else l.key
+                self.render_links()
+            clicked(row,toggle)
+            body.append(row)
+            if self.links_choosing==l.key:
+                for line,choice in link_ui.choice_rows(l,self):
+                    def chosen(l=l,choice=choice):
+                        self.links_choosing = None
+                        if choice=='go':
+                            pop.popdown()
+                            l.agent.window.select(l.agent)
+                        elif choice!=l.level:
+                            conn.set_level(l.agent,l.term,choice)
+                        else:
+                            self.render_links()
+                    clicked(line,chosen)
+                    body.append(line)
         pop.set_child(body)
+
+    def render_head(self,on_wall=False):
+        """The header names what runs here, and on the wall which tab this is."""
+        if self.head_title.get_text()!=self.name:
+            self.head_title.set_text(self.name)
+        self.head_tab.set_text(f'·  {self.title}')
+        self.head_tab.set_visible(on_wall)
 
     def glow_links(self):
         """The pill brightens while an agent reads or types here."""

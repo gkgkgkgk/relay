@@ -508,36 +508,57 @@ def echoed(screen,cursor,expected,allow_chip=True):
     expected = expected.strip()
     if not expected:
         return False
-    if '\n' not in expected:
-        if prompt_value(screen,cursor)==expected:
-            return True
-        if not cursor or not cursor[1].strip() or antigravity.needs_terminal(screen):
-            return False
-        # Count back from the last filled row: Antigravity keeps its input near
-        # the top of a tall terminal, with empty rows below it.
-        lines = [line.replace('\xa0',' ').rstrip() for line in screen.rstrip().splitlines()]
-        tail = cursor[1].replace('\xa0',' ').strip()
-        for last in range(len(lines)-1,max(-1,len(lines)-12),-1):
-            if lines[last].strip()!=tail:
-                continue
-            for first in range(last-1,max(-1,last-16),-1):
-                m = _PROMPT.fullmatch(lines[first].strip())
-                if m:
-                    value = m[1]
-                    for line in lines[first+1:last+1]:
-                        more = line.lstrip()
-                        if not more:
-                            return False
-                        if expected.startswith(value+more):
-                            value += more
-                        elif expected.startswith(value+' '+more):
-                            value += ' '+more
-                        else:
-                            return False
-                    return value==expected
-            break
+    if '\n' not in expected and single_echoed(screen,cursor,expected):
+        return True
+    # A long line can come back as a paste chip (Antigravity: "[Pasted text #1
+    # 1009 chars]"), or with its tabs as spaces: compare as a block.
+    return block_echoed(screen,expected,allow_chip)
+
+
+def chip_fits(chip,expected):
+    """A chip that states a size must match this draft, so an earlier paste
+    can never stand in for it."""
+    if m := re.search(r'(\d+)\s*chars?',chip,re.I):
+        return abs(int(m[1])-len(expected))<=2
+    if m := re.search(r'\+(\d+)\s*lines?',chip,re.I):
+        return int(m[1]) in (expected.count('\n'),expected.count('\n')+1)
+    return True
+
+
+def single_echoed(screen,cursor,expected):
+    if prompt_value(screen,cursor)==expected:
+        return True
+    if not cursor or not cursor[1].strip() or antigravity.needs_terminal(screen):
         return False
-    # Multiline draft: match either a CLI paste summary chip or the echoed prompt lines.
+    # Count back from the last filled row: Antigravity keeps its input near
+    # the top of a tall terminal, with empty rows below it.
+    lines = [line.replace('\xa0',' ').rstrip() for line in screen.rstrip().splitlines()]
+    tail = cursor[1].replace('\xa0',' ').strip()
+    for last in range(len(lines)-1,max(-1,len(lines)-12),-1):
+        if lines[last].strip()!=tail:
+            continue
+        for first in range(last-1,max(-1,last-16),-1):
+            m = _PROMPT.fullmatch(lines[first].strip())
+            if m:
+                value = m[1]
+                for line in lines[first+1:last+1]:
+                    more = line.lstrip()
+                    if not more:
+                        return False
+                    if expected.startswith(value+more):
+                        value += more
+                    elif expected.startswith(value+' '+more):
+                        value += ' '+more
+                    else:
+                        return False
+                return value==expected
+        break
+    return False
+
+
+def block_echoed(screen,expected,allow_chip=True):
+    """Match a CLI paste summary chip, or the echoed prompt lines ignoring
+    whitespace (wraps, indents, tabs shown as spaces)."""
     if antigravity.needs_terminal(screen):
         return False
     lines = [line.replace('\xa0',' ').rstrip() for line in screen.splitlines()]
@@ -552,8 +573,8 @@ def echoed(screen,cursor,expected,allow_chip=True):
                 break
             if line.strip():
                 block.append(line.strip())
-        if allow_chip and len(block)==1 and _PASTE_CHIP.fullmatch(block[0]):
-            return True
+        if len(block)==1 and _PASTE_CHIP.fullmatch(block[0]):
+            return allow_chip and chip_fits(block[0],expected)
         return re.sub(r'\s+','',''.join(block))==re.sub(r'\s+','',expected)
     return False
 

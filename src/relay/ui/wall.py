@@ -32,20 +32,14 @@ class Tile(Gtk.Overlay):
         self.add_css_class('tile')
         self.set_overflow(Gtk.Overflow.HIDDEN)
         self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.bar = Gtk.Box(spacing=7)
-        self.bar.add_css_class('tile-bar')
-        self.bar.append(Gtk.Image(file=str(ICONS/'terminal.svg'),pixel_size=12))
-        self.name = Gtk.Label(xalign=0,hexpand=True,ellipsize=Pango.EllipsizeMode.END)
-        self.bar.append(self.name)
-        self.body.append(self.bar)
-        # The ✕ takes the tile off the wall; the tab stays open.
+        # The tab's own header is the tile's title: the ✕ takes the tile off
+        # the wall (the tab stays open), and dragging the header moves it.
         self.off = Gtk.Button(has_frame=False,focusable=False,valign=Gtk.Align.CENTER,
                               tooltip_text='Take off the wall  ·  the tab stays open')
         self.off.set_child(Gtk.Label(label='✕'))
         self.off.add_css_class('tile-off')
         self.off.connect('clicked',lambda *_: GLib.idle_add(lambda: wall.take_off(session) or False))
-        self.bar.append(self.off)
-        drag_from(self.bar,session)
+        self.head_drag = drag_from(session.head,session)
         drop = Gtk.DropTarget.new(GObject.TYPE_STRING,Gdk.DragAction.MOVE)
         drop.connect('enter',lambda *_: self.add_css_class('drop-here') or Gdk.DragAction.MOVE)
         drop.connect('leave',lambda *_: self.remove_css_class('drop-here'))
@@ -72,10 +66,10 @@ class Tile(Gtk.Overlay):
         return True
 
     def show_off(self,live):
-        """An agent's tile has no title bar: the ✕ and the drag handle sit in its chat's header."""
+        """The ✕ sits at the end of the header showing: the chat's or the terminal's."""
         if self.off.get_parent() is not None:
             self.off.get_parent().remove(self.off)
-        (live.header if live is not None else self.bar).append(self.off)
+        (live.header if live is not None else self.session.head_end).append(self.off)
         if live is not None and not getattr(live,'wall_drag',None):
             live.wall_drag = drag_from(live.header,self.session)
 
@@ -86,14 +80,15 @@ class Tile(Gtk.Overlay):
 
     def sync(self,focused,needs_you):
         s = self.session
-        self.name.set_text(s.title)
+        s.render_head(on_wall=True)
+        if self.off.get_parent() is None:
+            self.show_off(self.live)
         if s.brand and self.live is None:
             # An agent's tile shows its chat, never the CLI's raw screen.
             self.live = live_view.LiveView(s,self.wall.window,False)
             self.live.undock(passive=True)
             self.add_overlay(self.live)
             s.view.set_opacity(0)
-            self.bar.set_visible(False)
             self.live.start()
             self.show_off(self.live)
         elif not s.brand and self.live is not None:
@@ -111,7 +106,6 @@ class Tile(Gtk.Overlay):
         live.undock(passive=True)
         self.add_overlay(live)
         self.session.view.set_opacity(0)
-        self.bar.set_visible(False)
         self.show_off(live)
 
     def lift(self):
@@ -139,12 +133,15 @@ class Tile(Gtk.Overlay):
         self.remove_overlay(self.live)
         self.live = None
         self.session.view.set_opacity(1)
-        self.bar.set_visible(True)
 
     def release(self):
         """Give the tab's view back, for the stack or another tile."""
         if self.live is not None:
             self.drop_live()
+        if self.off.get_parent() is not None:
+            self.off.get_parent().remove(self.off)
+        self.session.head.remove_controller(self.head_drag)
+        self.session.render_head(on_wall=False)
         view = self.session.view
         self.body.remove(view)
         return view

@@ -23,59 +23,53 @@ def mark(brand,size='small'):
     return m
 
 
-def level_switch(conn,link,focusable=True):
-    """Off · View · Run, as one linked group."""
-    group = box(spacing=0,valign=Gtk.Align.CENTER)
-    group.add_css_class('linked')
-    group.add_css_class('link-switch')
-    first = None
-    for level,name in LEVEL_NAMES.items():
-        shared = getattr(link,'shared',True)
-        b = Gtk.ToggleButton(label=name,active=shared and link.level==level,focusable=focusable)
-        b.set_tooltip_text(f'{agent_name(link)} {LEVEL_HELP[level]}')
-        if first is None:
-            first = b
-        else:
-            b.set_group(first)
-        def toggled(b,level=level):
-            if b.get_active() and (link.level!=level or not getattr(link,'shared',True)):
-                conn.set_level(link.agent,link.term,level)
-        b.connect('toggled',toggled)
-        group.append(b)
-    return group
-
-
 def agent_name(link):
     brand = link.agent.brand
     return brand.name if brand else 'The agent'
 
 
-def link_row(conn,link,here,popover=None,focusable=True):
-    """One link seen from one end: the other tab, the switch, and a way there."""
+def link_row(link,here):
+    """One link seen from one end: the other tab and what the agent may do
+    there. Only the current level shows; Enter or a click opens the choices."""
     other = link.term if here is link.agent else link.agent
+    shared = getattr(link,'shared',True)
     row = box(spacing=8)
     row.add_css_class('link-row')
-    if link.level=='off':
+    if link.level=='off' or not shared:
         row.add_css_class('off')
     if other is link.term:
         row.append(Gtk.Image(file=str(ICONS/'terminal.svg')))
     else:
         row.append(mark(other.brand,'medium'))
-    what = (LEVEL_HELP[link.level] if other is link.agent else
+    what = ('Not shared yet' if not shared else LEVEL_HELP[link.level] if other is link.agent else
             {'off':'Off','view':'Can read it','run':'Can read it and type into it'}[link.level])
-    if not getattr(link,'shared',True):
-        what = 'Not shared yet  ·  Enter to share it'
     row.append(label(other.title,'link-name',hexpand=True,valign=Gtk.Align.CENTER,width_chars=12,
                      max_width_chars=26,tooltip_text=f'{other.title} · {what}'))
-    row.append(level_switch(conn,link,focusable))
-    go = Gtk.Button(has_frame=False,valign=Gtk.Align.CENTER,focusable=focusable,
-                    tooltip_text=f'Go to {other.title}')
-    go.set_child(Gtk.Label(label='→'))
-    go.add_css_class('link-go')
-    def visit(*_):
-        if popover:
-            popover.popdown()
-        other.window.select(other)
-    go.connect('clicked',visit)
-    row.append(go)
+    level = label(LEVEL_NAMES[link.level] if shared else 'Not shared','link-level',valign=Gtk.Align.CENTER)
+    if shared and link.level=='run':
+        level.add_css_class('run')
+    row.append(level)
+    enter = label('↵','link-enter',valign=Gtk.Align.CENTER,tooltip_text='Enter to change')
+    row.append(enter)
     return row
+
+
+CHOICES = (('off','Off  ·  it can\'t see this terminal'),
+           ('view','View  ·  it can read it'),
+           ('run','Run  ·  it can read it and type into it'))
+
+
+def choice_rows(link,here):
+    """The choices that open below a link row: its levels, and a way to the other tab."""
+    other = link.term if here is link.agent else link.agent
+    shared = getattr(link,'shared',True)
+    rows = []
+    for choice,text in CHOICES+(('go',f'Go to {other.title}'),):
+        line = box(spacing=8)
+        line.add_css_class('relay-choice')
+        tick = Gtk.Label(label='●' if shared and choice==link.level else '',width_chars=2)
+        tick.add_css_class('choice-tick')
+        line.append(tick)
+        line.append(Gtk.Label(label=text,xalign=0,hexpand=True))
+        rows.append((line,choice))
+    return rows

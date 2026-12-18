@@ -120,6 +120,7 @@ class LiveView(Gtk.Box):
         pane.add_css_class('live')
         pane.add_css_class('live-'+self.brand.provider)
         header = Gtk.Box(spacing=10)
+        header.add_css_class('tab-head')     # the same header line as a terminal's
         pane.append(header)
         self.header = header
         self.symbol = Gtk.Label()
@@ -1073,7 +1074,6 @@ class LiveView(Gtk.Box):
         """name -> rows for each kind there is: shown, terminals, calls.
         Times show once, where they change."""
         from relay.ui import links as link_ui
-        conn = self.window.app.connection
         pop = self.relay_button.get_popover()
         pages = {}
         def stamp(at,last):
@@ -1103,28 +1103,22 @@ class LiveView(Gtk.Box):
             pages['shown'] = rows
         if linked:
             rows = []
+            def pick(row):
+                # A click does what Enter does on that row.
+                def picked(*_a):
+                    self.relay_cursor = [r for r,_k,_t in self.relay_rows_here()].index(row)
+                    self.relay_key(Gdk.KEY_Return,Gdk.ModifierType(0))
+                press = Gtk.GestureClick()
+                press.connect('released',picked)
+                row.add_controller(press)
             for l in linked:
-                # The chip's keys move a cursor, so its buttons don't take focus.
-                row = link_ui.link_row(conn,l,self.session,pop,focusable=False)
+                row = link_ui.link_row(l,self.session)
                 row.add_css_class('relay-row')
+                pick(row)
                 rows.append((row,'terminal',l))
                 if self.relay_choosing is not None and self.relay_choosing.key==l.key:
-                    for choice,text in (('off','Off  ·  it can\'t see this terminal'),
-                                        ('view','View  ·  it can read it'),
-                                        ('run','Run  ·  it can read it and type into it'),
-                                        ('go',f'Go to {l.term.title}')):
-                        line = Gtk.Box(spacing=8)
-                        line.add_css_class('relay-choice')
-                        tick = Gtk.Label(label='●' if l.shared and choice==l.level else '',width_chars=2)
-                        tick.add_css_class('choice-tick')
-                        line.append(tick)
-                        line.append(Gtk.Label(label=text,xalign=0,hexpand=True))
-                        pick = Gtk.GestureClick()
-                        def picked(*_a,line=line):
-                            self.relay_cursor = [r for r,_k,_t in self.relay_rows_here()].index(line)
-                            self.relay_key(Gdk.KEY_Return,Gdk.ModifierType(0))
-                        pick.connect('released',picked)
-                        line.add_controller(pick)
+                    for line,choice in link_ui.choice_rows(l,self.session):
+                        pick(line)
                         rows.append((line,'choice',(l,choice)))
             pages['terminals'] = rows
         if calls:
@@ -1194,7 +1188,7 @@ class LiveView(Gtk.Box):
         self.relay_rows,self.relay_tabs = pages,{}
         first = None
         icons = {'shown':'display','terminals':'terminal','calls':'relay-mark'}
-        names = {'shown':'Shown to you','terminals':'Terminals  ·  share one with Enter','calls':'Calls to Relay'}
+        names = {'shown':'Shown to you','terminals':'Terminals','calls':'Calls to Relay'}
         for name,rows in pages.items():
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=2)
             for row,_kind,_thing in rows:

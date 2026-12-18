@@ -108,6 +108,19 @@ class AgentPresentation(unittest.TestCase):
         self.assertTrue(echoed('❯ [Pasted text #1 +3 lines]\n? for shortcuts', (26, '❯ [Pasted text #1 +3 lines]'), draft))
         self.assertFalse(echoed('❯ Something else\n? for shortcuts', (16, '❯ Something else'), draft))
 
+    def test_one_line_draft_as_a_chip_or_with_tabs(self):
+        # Antigravity turns a long paste into a chip with its size, and shows tabs as spaces.
+        from relay.agents.parsing import echoed
+        rule = '─'*60
+        def screen(line):
+            return f'{rule}\n{line}\n{rule}\n                   auto · Gemini 4 Neon · medium',(1,line)
+        self.assertTrue(echoed(*screen('> [Pasted text #1 1009 chars]'),'x'*1009))
+        self.assertFalse(echoed(*screen('> [Pasted text #1 1009 chars]'),'x'*400))
+        self.assertTrue(echoed(*screen('> a tab    there'),'a tab\tthere'))
+        self.assertFalse(echoed(*screen('> something else'),'hello there'))
+        # An earlier turn with the same words never counts for an empty input.
+        self.assertFalse(echoed(f'> hello there\nAnswer\n{rule}\n> \n{rule}\n   auto',(3,'> '),'hello there'))
+
     def test_colors_and_backgrounds(self):
         from relay.agents.parsing import line_styles
         html = (
