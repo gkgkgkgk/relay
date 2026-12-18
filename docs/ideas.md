@@ -2,11 +2,12 @@
 
 A living list of what Relay could become. Ideas move between sections as they firm up, and leave when they ship or are dropped. Each one should answer to the design principles in the [README](../README.md): transparency, tactility and efficiency.
 
+- **Shipped** — built and in use; kept as a record of what was decided.
 - **Building** — agreed, designed well enough to start.
 - **Shaping** — worth doing, with open questions to settle first.
 - **Seeds** — unformed, kept so they don't slip away.
 
-## Building
+## Shipped
 
 ### Relay connection
 
@@ -16,7 +17,7 @@ One local MCP server that Claude Code, Codex and Antigravity all connect to. Rel
 - Done too: **Connect all harnesses** in Settings → Agents registers Relay in each CLI's global config, which is the only way Antigravity connects. It shows which harnesses are connected.
 - Done too: `open_tab` opens a terminal or a new agent chat with a command or prompt typed in. The user sends it, unless Relay has asked and the user allowed a terminal command to run.
 - Done too: agents learn at launch that they're in Relay. Claude Code loads Relay's tools up front instead of behind its tool search, and Codex gets a short note.
-- Left: reading another agent's chat, which belongs with **Agents talking to each other**.
+- Moved: reading another agent's chat now belongs with **Agents talking to each other**.
 
 ### Shared terminals
 
@@ -36,9 +37,7 @@ An agent shows you something it would rather show than describe. It's a way for 
 - Done: a sheet rising from the message box, with the agent's line on top, rather than the full-window reader. Tried three placements: covering the conversation, a sheet, and a side panel. The sheet won, on our own look and an outside review. Covering hides what the display answers, and a side panel squeezes wide content. Things shown last as long as the chat, with their files in the chat's temporary folder.
 - Done: the chip in tabs (Shown, Terminals, Calls), each an icon and a count, with an icon for each kind of thing shown. Ctrl Shift S opens it, Tab cycles the tabs, ↑ ↓ and Enter choose, and Esc closes. Nothing moves sideways: a terminal's levels open as rows below it, so one direction means one thing. Tried one list with headings, and a separate chip for each kind. Headings were as busy as before, and separate chips added surfaces.
 - Dropped for now: HTML pages. They belong in the browser, and rendering them in Relay would need WebKitGTK and a sandbox.
-- Left: no way back from a display to the chat, such as a comment on a line.
-
-## Shaping
+- Done: a way back. With a display open, your message is about it: Relay names the display and quotes what you selected in it (code keeps its line numbers), and the sheet steps aside so the answer shows.
 
 ### The wall: several tabs at once
 
@@ -48,15 +47,30 @@ Like a security-camera wall, with one keyboard: a project's tabs on screen toget
 - Dropped: One and a strip. Small tiles of terminal text aren't readable, and the sidebar's dots already show who needs you. The rule: a tile must be large enough to read, so the grid stops at four.
 - Not doing: a freeform grid with resizable panes, or tabs torn off into their own windows. Both make you manage a layout.
 - Learned: the chat view read "the visible screen" from the focused tab, so other tiles showed the wrong screen. Changing layouts now carries running chats over instead of rebuilding them, so conversations don't replay.
-- Left: try it with real work. Watch whether Grid earns its place next to Two, and whether software rendering keeps up with four live tiles.
+- Settled: Grid stays next to Two. Two is the everyday layout; Grid is for watching several agents at once.
+
+## Building
+
+Nothing yet: the next item is agreed in Shaping first.
+
+## Shaping
 
 ### Handoffs and catch-up
 
-One private handoff document per project. Relay fills in the facts it already reads from transcripts, such as files touched, commands run and limit warnings, with no model calls. The agent writes a short summary only at checkpoints: a finished task, or a limit warning. A new chat picks it up automatically and says so with a chip that opens the document.
+Abandon a chat without losing anything, and start a new one, in any harness, already up to date.
 
-Borrowed from [tstack's catch-up skill](https://github.com/t3dotgg/tstack/tree/main/skills/catch-up): check that the work is still needed before resuming it, and the status shape — what it is, where it's at, what's left, next step. Not borrowed: its rebasing, force-pushing and PR closing, which don't fit a commit-to-main workflow or an automatic step.
+Relay already has half of this. **Chats** can catch up a chat from another, and it archives a chat after 14 days with a recovery snapshot. Both carry only about six recent message excerpts: no facts, and nothing about what's left to do.
 
-- Store it privately in Relay's state, or in the repo so other machines see it?
+Researched: [tstack's catch-up](https://github.com/t3dotgg/tstack/tree/main/skills/catch-up) (MIT), community handoff skills such as [robertguss's](https://github.com/robertguss/claude-code-toolkit/tree/main/skills/handoff) and [davila7's](https://github.com/davila7/claude-code-templates/tree/main/cli-tool/components/skills/enterprise-communication/session-handoff), and cross-agent tools such as [handoff-agent](https://pypi.org/project/handoff-agent/).
+- From tstack: before resuming, check that the work is still needed against what changed since. And its 15-second status shape: what this is, where it's at, what's left, next step. Not its PR closing, rebasing and force pushes, which don't fit committing to main.
+- From the community skills: chain each handoff to the one before it, and keep what's confirmed apart from guesses, so a guess doesn't arrive as a fact.
+- Not taken: skill files. They only reach Claude Code, depend on the model remembering to write, and leave files in the repo. Relay already reads all three harnesses' transcripts and speaks to all three over MCP, so it's the right place.
+
+Proposed: one living handoff per project, kept privately in Relay's state.
+- **Facts, with no model calls:** the commit it was written at, files touched and commands run per chat (from transcripts), open terminals and servers, limit warnings.
+- **The agent's note:** written with a new `handoff` tool at checkpoints, such as a finished task, a limit warning, or when you wrap up. It uses the 15-second shape and keeps Confirmed apart from Not verified. Each note links to the previous one, which later gives **Agents talking to each other** its timeline.
+- **Catch up:** a new chat learns in one line that a handoff exists, and spends nothing until you ask. Saying "catch up", or one key, makes it read the handoff, check `git log` since its commit, drop what's already done, and give the 15-second summary before doing anything.
+- **Wrap up:** one key asks the agent for its note, then archives the chat. Automatic archiving keeps its 14 days, and its snapshot becomes the handoff instead of excerpts.
 
 ### Agents talking to each other
 

@@ -66,6 +66,16 @@ def footer_key(key,mods):
     return None
 
 
+def about_display(view,value):
+    """With a display open, the message is about it; the sheet then steps
+    aside so the answer shows."""
+    if not isinstance(getattr(view,'display_card',None),Gtk.Widget):
+        return value
+    value = view.display_reply(value)
+    view.close_display()
+    return value
+
+
 class Project(Gtk.ApplicationWindow):
     def __init__(self, app, path):
         super().__init__(application=app, default_width=1120, default_height=730)
@@ -2442,6 +2452,7 @@ class Project(Gtk.ApplicationWindow):
         starting = (not working and parsing.prompt_row(screen,session.cursor_line())[0] is None
                     and not approvals.parse(screen)
                     and not parsing.cli_owns_screen(screen,session.cursor_line(),session.brand))
+        value = about_display(view,value)
         if working or starting or session.queue:
             self.enqueue(view,session,raw_text,value,
                          'Queue paused.' if session.queue_paused else

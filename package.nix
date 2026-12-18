@@ -16,7 +16,7 @@ let
     categories = [ "System" "TerminalEmulator" "Development" ];
     terminal = false;
   };
-in pkgs.runCommand "relay-0.24.2" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+in pkgs.runCommand "relay-0.24.3" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
   mkdir -p $out/{bin,lib/python} $out/share
   cp -r ${source} $out/lib/python/relay
   cp -r ${desktop}/share/applications $out/share/

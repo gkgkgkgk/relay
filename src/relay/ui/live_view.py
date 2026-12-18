@@ -884,7 +884,7 @@ class LiveView(Gtk.Box):
         line.append(what)
         words.append(line)
         head.append(words)
-        hint = Gtk.Label(label='Esc  Close',valign=Gtk.Align.START)
+        hint = Gtk.Label(label='Replies are about this  ·  Select to quote  ·  Esc  Close',valign=Gtk.Align.START)
         hint.add_css_class('display-hint')
         head.append(hint)
         close = Gtk.Button(has_frame=False,valign=Gtk.Align.START,tooltip_text='Close  Esc',
@@ -915,6 +915,7 @@ class LiveView(Gtk.Box):
         self.scroll_overlay.add_overlay(scrim)
         self.scroll_overlay.add_overlay(card)
         self.display_card,self.display_scrim = card,scrim
+        self.display_item = item
         self.scroll.add_css_class('behind-display')
         self.render_relay(force=True)
 
@@ -923,10 +924,35 @@ class LiveView(Gtk.Box):
         if card is not None:
             self.scroll_overlay.remove_overlay(card)
             self.scroll_overlay.remove_overlay(self.display_scrim)
-            self.display_card = self.display_scrim = None
+            self.display_card = self.display_scrim = self.display_item = None
             self.scroll.remove_css_class('behind-display')
             return True
         return False
+
+    def display_reply(self,text):
+        """A message sent with a display open is about it: say which, and quote
+        what the user selected in it, so the agent knows exactly what they mean."""
+        item = getattr(self,'display_item',None)
+        if item is None or getattr(self,'display_card',None) is None:
+            return text
+        picked = []
+        stack = [self.display_scroll]
+        while stack:
+            widget = stack.pop()
+            if isinstance(widget,Gtk.Label) and widget.get_selectable():
+                bounds = widget.get_selection_bounds()
+                if bounds and bounds[0]!=bounds[1]:
+                    picked.append(widget.get_text()[min(bounds):max(bounds)])
+            child = widget.get_last_child()
+            while child is not None:
+                stack.append(child)
+                child = child.get_prev_sibling()
+        about = item['title']
+        if item.get('path'):
+            about += f' ({item["path"]})'
+        head = f'(About what you showed: "{about}")'
+        quote = '\n'.join('> '+line for part in picked for line in part.strip('\n').splitlines())
+        return '\n'.join([head]+([quote] if quote else []))+'\n\n'+text
 
     def page_display(self,down):
         """Page Up and Down scroll an open display; False if none is open."""
